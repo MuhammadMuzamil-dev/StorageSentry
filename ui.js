@@ -1,7 +1,9 @@
 'use strict';
 const token=location.hash.slice(1);
+for(const b of document.querySelectorAll('nav button[data-target]'))b.onclick=()=>document.getElementById(b.dataset.target).scrollIntoView({block:'start',behavior:'smooth'});
 const $=id=>document.getElementById(id);
 let state={phase:'idle',rows:[],drives:[],discovery:[]}, selected=new Set(), plan=null, pickedFiles=new Set(), previewInputs=[], lastScan=null;
+let planning=false, submitting=false, expiresAt=0, requestError='', scrollResult=false;
 let polling=false, ended=false, lastRendered='', lastHistoryEvent='', lastHierarchy='', lastCustom='', lastManaged='';
 const fmt=n=>{n=Number(n)||0;return n>=1073741824?(n/1073741824).toFixed(2)+' GiB':n>=1048576?(n/1048576).toFixed(1)+' MiB':n>=1024?(n/1024).toFixed(1)+' KiB':n+' B'};
 function node(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
@@ -9,7 +11,8 @@ function clear(id){$(id).replaceChildren()}
 function td(tr,text,cls){const e=node('td',text,cls);tr.append(e);return e}
 function add(parent,tag,text,cls){const el=node(tag,text,cls);parent.append(el);return el}
 async function api(path,data={}){const r=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Local-Token':token},body:JSON.stringify(data),cache:'no-store'});let d=await r.json();if(!r.ok)throw Error(d.error||'Request failed');return d}
-function message(t,error=false){$('job-message').textContent=t;$('job-message').className=error?'error':''}
+function message(t,error=false){if(error){requestError=t;$('request-status').textContent=t;$('request-status').className='error'}else{$('job-message').textContent=t;$('job-message').className=''}}
+function clearRequest(){requestError='';$('request-status').textContent=''}
 function eligible(r){return state.cleanup_enabled===true && state.phase==='ready' && r.mode==='auto' && r.status==='complete' && r.eligible_files>0}
 function decisionReason(r){
  if(r.status!=='complete')return 'Unavailable: '+r.status+' (no automatic cleanup).';
@@ -29,7 +32,7 @@ function chosen(){return state.rows.filter(r=>selected.has(r.id)&&eligible(r))}
 function updateSelection(){
  const candidates=state.rows.filter(r=>r.mode==='auto'&&r.status==='complete'&&r.eligible_files>0);const manual=state.rows.filter(r=>r.mode==='manual'&&r.status==='complete');$('candidate-summary').textContent=fmt(candidates.reduce((n,r)=>n+r.eligible_bytes,0))+' native-verified automatic candidates · '+fmt(manual.reduce((n,r)=>n+r.bytes,0))+' measured in manual-action locations (not guaranteed reclaimable)'+(state.cleanup_enabled?'':' · cleanup locked');
  const rows=chosen();$('selected-summary').textContent=rows.length+' selected categories · '+rows.reduce((n,r)=>n+r.eligible_files,0).toLocaleString()+' eligible files · '+fmt(rows.reduce((n,r)=>n+r.eligible_bytes,0));
- $('preview').disabled=!rows.length;
+ $('preview').disabled=!rows.length||planning||submitting;
 }
 function openRow(r,parent){if(['not present','protected','protected or inaccessible'].includes(r.status))return;const b=node('button','Open folder','small');b.addEventListener('click',async()=>{try{await api('open',{id:r.id})}catch(e){message(e.message,true)}});parent.append(b)}
 function drawRows(){
@@ -53,10 +56,14 @@ function drawRows(){
 }
 function drawTree(parent,n,alloc,depth=0){
  const branch=add(parent,'details',undefined,'tree-node');if(depth===0)branch.open=true;
- add(branch,'summary',n.path+' — '+fmt(n.bytes)+' · '+n.files.toLocaleString()+' files');
+ const summary=add(branch,'summary',undefined,'tree-summary');
+ const full=String(n.path), name=depth===0?full:full.split(/[\\/]/).filter(Boolean).pop()||full;
+ const title=add(summary,'span',name,'tree-name');title.title=full;
+ add(summary,'span',fmt(n.bytes)+' · '+n.files.toLocaleString()+' files','tree-size');
+ if(depth>0)add(branch,'p',full,'path tree-path');
  if(alloc)add(branch,'p','Allocated measured: '+fmt(n.allocated_bytes)+' · '+n.allocation_unknown+' unmeasured · '+n.duplicate_links+' repeated hard-link paths','small');
  add(branch,'p','Direct files: '+fmt(n.direct_bytes)+' · Hidden: '+fmt(n.hidden_bytes)+' · Large (≥100 MiB): '+n.large_files+' · Excluded: '+n.excluded+' · Errors: '+n.errors,'small');
- if(depth>0){const drill=add(branch,'button','Set as selected-folder inspection','small');drill.onclick=()=>{$('custom-paths').value=n.path;message('Folder selected for a new read-only inspection. Click Scan safe caches or Deep local-drive audit.');}}
+ if(depth>0){const drill=add(branch,'button','Inspect this folder','small');drill.onclick=()=>{$('custom-paths').value=n.path;message('Folder selected for a new read-only inspection. Click Scan safe caches or Deep local-drive audit.');$('audit').scrollIntoView?.({block:'start'});}}
  for(const child of n.children||[])drawTree(branch,child,alloc,depth+1);
  if(n.children_count>(n.children||[]).length)add(branch,'p',(n.children_count-(n.children||[]).length)+' additional child folders included in totals, not displayed here.','small');
 }
@@ -83,7 +90,9 @@ function drawManaged(){
 function render(){
  $('status-pill').textContent=state.phase;$('gate').textContent=state.cleanup_enabled?'Startup integrity + Windows fixture QA passed. Cleanup requires explicit per-file selection.':'Cleanup locked: launch START.cmd on Windows to run automatic QA. Audit remains available.';message(state.message||'Ready',state.phase==='error');
  const busy=['scanning','cleaning'].includes(state.phase);
- $('scan').disabled=busy;$('deep').disabled=busy;$('cancel').disabled=!busy;$('exit').disabled=busy;$('report').disabled=busy||!state.scan_id;
+ $('rescan').disabled=busy; $('scan').disabled=busy;$('deep').disabled=busy;$('cancel').disabled=!busy;$('exit').disabled=busy;$('report').disabled=busy||!state.scan_id;
+ const progress=state.cleanup_progress||{};$('job-progress').hidden=state.phase!=='cleaning';$('job-progress').max=progress.total||1;$('job-progress').value=progress.done||0;
+ if(requestError)$('request-status').textContent=requestError;
  if(state.scan_id!==lastScan){selected.clear();lastScan=state.scan_id}
  if(state.phase!=='ready')selected.clear();
  clear('drives');
@@ -99,25 +108,38 @@ function render(){
  const completeEvent=state.scan_id&&['ready','cleaned','cancelled'].includes(state.phase)?state.scan_id+':'+state.phase:'';
  if(completeEvent&&completeEvent!==lastHistoryEvent){lastHistoryEvent=completeEvent;history()}
  clear('results');
- if(state.cleanup){const c=state.cleanup;for(const r of c.rows){add($('results'),'strong',r.label);add($('results'),'p',r.deleted+' confirmed removed · '+fmt(r.logical_bytes)+' logical · '+r.changed+' changed · '+r.blocked+' blocked · '+r.locked_or_denied+' locked/denied · '+r.not_confirmed+' not confirmed · '+r.cancelled+' cancelled')}
- for(const a of c.after||[]){const b=(c.before||[]).find(d=>d.drive===a.drive);if(b)add($('results'),'p',a.drive+' actual net free-space change: '+(a.free-b.free>=0?'+':'−')+fmt(Math.abs(a.free-b.free))+' (includes other system activity)')}
- }else add($('results'),'p','No cleanup performed.');
+ if(state.cleanup){
+  const c=state.cleanup;const removed=c.removed??c.rows.reduce((n,r)=>n+r.deleted,0);
+  const headline=add($('results'),'div',removed?'Cleanup completed: '+removed+' confirmed removed':'No files removed','result-head '+(removed?'success':'warning'));
+  add($('results'),'p',(c.selected??c.rows.reduce((n,r)=>n+(r.selected||0),0))+' selected · '+fmt(c.rows.reduce((n,r)=>n+r.logical_bytes,0))+' confirmed logical bytes removed.');
+  for(const r of c.rows){add($('results'),'strong',r.label);add($('results'),'p',r.deleted+' removed · '+r.changed+' changed · '+r.blocked+' blocked · '+r.locked_or_denied+' locked/denied · '+r.not_confirmed+' unconfirmed · '+(r.recreated||0)+' recreated · '+(r.error||0)+' errors · '+r.cancelled+' cancelled','small')}
+  for(const a of c.after||[]){const b=(c.before||[]).find(d=>d.drive===a.drive);if(b)add($('results'),'p',a.drive+' actual net free-space change: '+(a.free-b.free>=0?'+':'−')+fmt(Math.abs(a.free-b.free))+' (includes other system activity)')}
+  if(c.file_results?.length){
+   const wrap=add($('results'),'div',undefined,'table-wrap');const t=add(wrap,'table');const head=add(t,'thead');const hr=add(head,'tr');for(const h of ['Outcome','Exact file (local session)','Detail'])add(hr,'th',h);
+   const body=add(t,'tbody');
+   const descriptions={deleted:'Confirmed removed',changed:'Changed since preview',blocked:'Protected or policy blocked',locked_or_denied:'In use or permission denied',not_confirmed:'Deletion not confirmed',recreated:'Path now contains a new file; retained',cancelled:'Cancelled',error:'Operation error'};
+   for(const f of c.file_results){const tr=add(body,'tr');add(td(tr),'span',descriptions[f.outcome]||f.outcome,'tag '+(f.outcome==='deleted'?'auto':'manual'));add(td(tr),'span',f.path,'path');td(tr,f.stage+(f.winerror?' · Windows error '+f.winerror:'')+' · '+fmt(f.bytes),'small')}
+  }
+  if(scrollResult){scrollResult=false;$('request-status').textContent=removed?removed+' files confirmed removed.':'No files removed. See results.';$('request-status').className=removed?'success':'error';$('cleanup-result').scrollIntoView?.({block:'start',behavior:'smooth'})}
+ }else if(state.phase==='cleaning')add($('results'),'p','Cleanup request accepted. Validating selected files…');
+ else add($('results'),'p','No cleanup performed in this scan.');
  if(state.log_warning)add($('results'),'p',state.log_warning,'error');
 }
 async function poll(){if(ended||polling)return;polling=true;try{state=await api('state');const serial=JSON.stringify(state);if(serial!==lastRendered){lastRendered=serial;render()}}catch(e){message(e.message,true)}finally{polling=false}}
-async function runScan(deep){try{if(deep&&!confirm('Deep audit recursively measures allowed local-drive folders, including ordinary hidden entries. Private/system stores and reparse/cloud entries remain excluded. It can take minutes and cannot delete anything. Continue?'))return;selected.clear();const custom_paths=$('custom-paths').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);if(custom_paths.length&&!confirm('Inspect only the selected folder metadata? These folders cannot be cleaned automatically.'))return;await api('scan',{deep,exclusions:$('exclusions').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),custom_paths,deep_budget:$('deep-budget').value||'standard',include_removable:$('include-removable').checked,allocation:$('allocation').checked});await poll()}catch(e){message(e.message,true)}}
-$('scan').onclick=()=>runScan(false);$('deep').onclick=()=>runScan(true);
+async function runScan(deep){try{clearRequest();if(deep&&!confirm('Deep audit recursively measures allowed local-drive folders, including ordinary hidden entries. Private/system stores and reparse/cloud entries remain excluded. It can take minutes and cannot delete anything. Continue?'))return;selected.clear();const custom_paths=$('custom-paths').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);if(custom_paths.length&&!confirm('Inspect only the selected folder metadata? These folders cannot be cleaned automatically.'))return;await api('scan',{deep,exclusions:$('exclusions').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),custom_paths,deep_budget:$('deep-budget').value||'standard',include_removable:$('include-removable').checked,allocation:$('allocation').checked});await poll()}catch(e){message(e.message,true)}}
+$('scan').onclick=()=>runScan(false);$('rescan').onclick=()=>runScan(false);$('deep').onclick=()=>runScan(true);
 $('cancel').onclick=async()=>{try{await api('cancel')}catch(e){message(e.message,true)}};
 $('settings').onclick=async()=>{try{await api('settings')}catch(e){message(e.message,true)}};
 $('filter').onchange=drawRows;$('clear').onclick=()=>{selected.clear();drawRows()};
 function updatePlanSelection(){
  const files=(plan?.files||[]).filter(f=>pickedFiles.has(f.id));
  $('plan-summary').textContent=files.length+' files selected · '+fmt(files.reduce((n,f)=>n+f.bytes,0));
- $('execute').disabled=!files.length||$('phrase').value!=='CLEAN SELECTED';
+ const left=Math.max(0,Math.ceil((expiresAt-Date.now())/1000));$('plan-expiry').textContent=left?'Preview valid for '+left+' s':'Preview expired; close and preview again.';
+ $('execute').disabled=submitting||!left||!files.length||$('phrase').value.trim()!=='CLEAN SELECTED';
 }
-$('preview').onclick=async()=>{try{
+$('preview').onclick=async()=>{if(planning||submitting)return;planning=true;clearRequest();try{
  $('preview').disabled=true;
- plan=await api('plan',{scan_id:state.scan_id,ids:chosen().map(r=>r.id)});
+ plan=await api('plan',{scan_id:state.scan_id,ids:chosen().map(r=>r.id)});expiresAt=Date.now()+1000*plan.expires_seconds;$('plan-error').textContent='';
  clear('plan-rows');clear('plan-files');pickedFiles=new Set();previewInputs=[];
  for(const r of plan.rows){add($('plan-rows'),'strong',r.label+' — '+r.files+' files, '+fmt(r.bytes));add($('plan-rows'),'p',r.path,'path')}
  add($('plan-rows'),'p','Recheck rejected: '+plan.rejected+' · Outside this batch: '+plan.remaining+' · Preview expires in '+plan.expires_seconds+' seconds. Only displayed and checked files can be removed.','small');
@@ -128,16 +150,29 @@ $('preview').onclick=async()=>{try{
   add(row,'p',f.path,'path');add(row,'p','Modified: '+f.modified+' · Created: '+(f.created||'unavailable')+' · Creation/change: '+f.created_or_changed+' · Links: '+f.links+' · Minimum timestamp age: '+f.min_age_days+' days','small');
  }
  $('phrase').value='';updatePlanSelection();$('confirm').showModal()
- }catch(e){message(e.message,true)}finally{updateSelection()}};
+ }catch(e){message(e.message,true)}finally{planning=false;updateSelection()}};
 $('select-preview-all').onclick=()=>{if(!plan)return;for(const [input,id] of previewInputs){input.checked=true;pickedFiles.add(id)}updatePlanSelection()};
 $('clear-preview-all').onclick=()=>{for(const [input] of previewInputs)input.checked=false;pickedFiles.clear();updatePlanSelection()};
 $('phrase').oninput=updatePlanSelection;
-$('abort').onclick=()=>{$('confirm').close();plan=null;pickedFiles.clear()};
-$('confirm').addEventListener('cancel',()=>{plan=null;pickedFiles.clear()});
-$('execute').onclick=async()=>{if(!plan||!pickedFiles.size)return;$('execute').disabled=true;try{await api('cleanup',{token:plan.token,phrase:$('phrase').value,file_ids:[...pickedFiles]});plan=null;pickedFiles.clear();$('confirm').close();await poll()}catch(e){$('confirm').close();plan=null;pickedFiles.clear();message(e.message,true)}};
-$('report').onclick=()=>{const data=JSON.stringify(state,null,2);const url=URL.createObjectURL(new Blob([data],{type:'application/json'}));const a=node('a');a.href=url;a.download='StorageSentry-report-'+new Date().toISOString().slice(0,10)+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};
+$('abort').onclick=()=>{if(submitting)return;$('confirm').close();plan=null;pickedFiles.clear()};
+$('confirm').addEventListener('cancel',e=>{if(submitting){e.preventDefault();return}plan=null;pickedFiles.clear()});
+$('execute').onclick=async()=>{
+ if(!plan||!pickedFiles.size||submitting||Date.now()>=expiresAt||$('phrase').value.trim()!=='CLEAN SELECTED')return;
+ submitting=true;$('execute').disabled=true;$('abort').disabled=true;$('plan-error').textContent='Submitting exact file selection…';
+ try{
+  await api('cleanup',{token:plan.token,phrase:'CLEAN SELECTED',file_ids:[...pickedFiles]});
+  plan=null;pickedFiles.clear();$('confirm').close();clearRequest();
+  $('request-status').textContent='Cleanup accepted. Waiting for verified results.';$('request-status').className='success';
+  scrollResult=true;await poll();
+ }catch(e){
+  // Preserve the reason until the user dismisses; a polling update cannot hide it.
+  $('plan-error').textContent='Cleanup not accepted: '+e.message+' Review the error, close and preview again.';
+  message('Cleanup not accepted: '+e.message,true);expiresAt=0;
+ }finally{submitting=false;$('abort').disabled=false;updatePlanSelection()}
+};
+$('report').onclick=()=>{const safe=JSON.parse(JSON.stringify(state));if(safe.cleanup)delete safe.cleanup.file_results;const data=JSON.stringify(safe,null,2);const url=URL.createObjectURL(new Blob([data],{type:'application/json'}));const a=node('a');a.href=url;a.download='StorageSentry-report-'+new Date().toISOString().slice(0,10)+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};
 async function history(){try{const d=await api('history');clear('history');for(const h of d.history){const tr=add($('history'),'tr');td(tr,h.time||'');td(tr,h.event||'');td(tr,h.drives.map(x=>x.drive+' '+fmt(x.free)).join(' · '));td(tr,fmt(h.cache_bytes))}if(!d.history.length)td(add($('history'),'tr'),'No local history yet.').colSpan=4;clear('growth');
  const g=d.growth;if(!g){add($('growth'),'p','Two audit snapshots are needed.')}else{add($('growth'),'p',g.from+' → '+g.to,'small');const delta=n=>(n>0?'+':n<0?'−':'')+fmt(Math.abs(n));for(const v of g.drives)add($('growth'),'p',v.drive+' net used change: '+delta(v.used_delta));for(const v of g.caches)add($('growth'),'p',v.label+': '+delta(v.delta),'small');if(!g.caches.length)add($('growth'),'p','No comparable cache-size change detected.','small')}}catch(e){message(e.message,true)}}
 $('history-refresh').onclick=history;
 $('exit').onclick=async()=>{try{await api('exit');ended=true;message('Local server stopped. You can close this browser tab.');for(const b of document.querySelectorAll('button'))b.disabled=true}catch(e){message(e.message,true)}};
-if(!token){message('Session token missing. Open the URL displayed by START.cmd.',true);for(const b of document.querySelectorAll('button'))b.disabled=true}else{poll();history();setInterval(poll,1100)}
+if(!token){message('Session token missing. Open the URL displayed by START.cmd.',true);for(const b of document.querySelectorAll('button'))b.disabled=true}else{poll();history();setInterval(poll,1100);setInterval(()=>{if(plan&&!submitting)updatePlanSelection()},1000)}
