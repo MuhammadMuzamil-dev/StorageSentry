@@ -18,7 +18,7 @@ def fingerprint():
 def qa_passed():
     try:
         p=ROOT/'windows_qa_pass.json'
-        return path_chain_safe(p) and p.stat().st_nlink==1 and json.loads(p.read_text(encoding='utf-8')).get('fingerprint')==fingerprint()
+        return path_chain_safe(p) and p.is_file() and p.stat().st_nlink==1 and p.stat().st_size<10000 and json.loads(p.read_text(encoding='utf-8')).get('fingerprint')==fingerprint()
     except (OSError,ValueError,AttributeError): return False
 
 def compare_audits(audits):
@@ -77,10 +77,11 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200,(ROOT/name).read_bytes(),ctype)
     def _auth(self):
         token=self.headers.get('X-Local-Token','')
+        if not token.isascii() or len(token)>128:return False
         return (self._host_ok() and self.headers.get('Origin')==self.server.origin
               and hmac.compare_digest(token,self.server.token))
     def do_POST(self):
-        if not self._auth(): return self._send(403,{'error':'Local session authentication required'})
+        if not self._auth(): return self._send(403,{'error':'Local session authentication required. Relaunch START.cmd.'})
         if self.headers.get('Content-Type','').split(';')[0]!='application/json':
             return self._send(415,{'error':'JSON only'})
         try:
@@ -135,7 +136,7 @@ class Handler(BaseHTTPRequestHandler):
                 if e.log_dir and path_chain_safe(e.log_dir):
                     # Local-only, bounded read of this application's own logs.
                     for p in sorted(e.log_dir.glob('????-??-??.jsonl'),reverse=True)[:14]:
-                        if not path_chain_safe(p) or p.stat().st_size>5_100_000: continue
+                        if not path_chain_safe(p) or not p.is_file() or p.stat().st_nlink!=1 or p.stat().st_size>5_100_000: continue
                         try:
                             for line in p.read_text(encoding='utf-8').splitlines()[-100:]:
                                 v=json.loads(line)
@@ -155,6 +156,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404,{'error':'Not found'})
         except ValueError as ex: return self._send(400,{'error':str(ex)})
         except (OSError,RuntimeError): return self._send(500,{'error':'Operation unavailable or access denied. No escalation attempted.'})
+        except (TypeError,KeyError,AttributeError,OverflowError): return self._send(400,{'error':'Invalid request or malformed local data.'})
 
 def main():
     if os.name!='nt':

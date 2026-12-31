@@ -174,7 +174,7 @@ def audit_volume(vol,cancel,progress,exclusions=(),*,budget='standard',allocatio
                     except OSError:n['errors']+=1
         except OSError:n['errors']+=1
         return n
-    if protected(root) or any(within(root,x) for x in exclusions):
+    if protected(root) or (root.parent!=root and name_blocked(root.name)) or any(within(root,x) for x in exclusions):
         tree=empty_node(root);tree['excluded']=1;stopped='root excluded'
     else:
         progress(f'Deep audit {vol["drive"]}: preparing hierarchy')
@@ -211,8 +211,9 @@ def managed_areas(volumes,cancel,progress,exclusions=(),*,budget='standard'):
             p=Path(vol['drive'])/name
             if protected(p) or any(within(p,x) for x in exclusions):continue
             try:
+                if not path_chain_safe(p):continue
                 st=p.lstat()
-                if not is_regular(st) or not path_chain_safe(p):continue
+                if not is_regular(st):continue
                 yield {'label':name+' (OS-managed)','path':str(p),'bytes':st.st_size,'files':1,'status':'metadata only','errors':0,'skipped':0}
             except FileNotFoundError:continue
             except OSError:

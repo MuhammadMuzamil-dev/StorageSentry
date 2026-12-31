@@ -19,7 +19,9 @@ DENY_NAMES = {
     'windows', 'program files', 'program files (x86)', 'programdata',
     'system volume information', '$recycle.bin', 'recovery', 'boot',
     '.ssh', '.gnupg', '.git', '.aws', '.azure', '.kube', '.docker',
-    'credentials', 'secrets', 'passwords', 'vault', 'user data', 'backup', 'backups'
+    'credentials', 'secrets', 'passwords', 'vault', 'user data', 'backup', 'backups',
+    'private', 'confidential', 'certificates', 'security', 'wallet', 'wallets', '.config',
+    '.npmrc', '.pypirc', '.netrc', 'crashdumps', 'system32', 'syswow64'
 }
 # Even a cache subdirectory may contain links or confidential-looking artifacts.
 # Do not traverse these tokens inside any scanned root.
@@ -49,10 +51,10 @@ def protected(p):
 def is_regular(s): return stat.S_ISREG(s.st_mode) and not (getattr(s,'st_file_attributes',0)&REPARSE)
 
 def blocked_name(name, deep=False):
-    n=name.casefold()
-    if n in INNER_DENY or n.startswith(('onedrive - ', '.env', 'password', 'credential', 'secret', 'token-')):
+    n=name.rstrip(' .').casefold()
+    if n in INNER_DENY or n.startswith(('onedrive - ', '.env', 'password', 'credential', 'secret', 'token-', 'private-', 'confidential-')):
         return True
-    return Path(n).suffix in SKIP_SUFFIXES if not deep else False
+    return Path(n).suffix in (SKIP_SUFFIXES|{'.dmp'}) if not deep else Path(n).suffix in {'.pem','.key','.pfx','.p12','.kdbx','.env','.dmp'}
 
 @dataclass(frozen=True)
 class Rule:
@@ -171,6 +173,8 @@ def scan_rule(rule, cancel, deadline, *, max_files=MAX_FILES, max_depth=MAX_DEPT
     if protected(root) or any(within(root,x) for x in exclusions):
         row.update(status='protected', mode='info')
         return row,manifest
+    if not path_chain_safe(root.parent):
+        row.update(status='protected or inaccessible',mode='info'); return row,manifest
     try: root_stat=root.lstat()
     except FileNotFoundError:
         row['status']='not present'; return row,manifest
@@ -272,7 +276,7 @@ def system_metrics():
 
 def custom_allowed(p,volumes,profile):
     # Explicit subfolders only; never whole volume, whole profile, browser data, or protected names.
-    if not p.is_absolute() or protected(p) or '..' in p.parts or (os.name=='nt' and protected(os.path.realpath(p))):
+    if not p.is_absolute() or protected(p) or '..' in p.parts:
         return False
     drive=next((Path(v['drive']) for v in volumes if within(p,v['drive'])),None)
     if drive is None or norm(p)==norm(drive): return False
@@ -342,14 +346,16 @@ def safe_unlink_test(record, root):
     except FileNotFoundError: return 'changed'
     except OSError: return 'locked_or_denied'
 
-def windows_file_operation(record,root,delete=False):
-    """Exclusive native handle validation; only delete=True marks the file for removal."""
-    if os.name!='nt': return 'blocked'
+def windows_file_operation(record,root,delete=False,diagnostic=False):
+    """Exact-handle Windows operation. No forced access, no pathname-delete fallback."""
+    def result(status,stage,error=0):
+        return {'outcome':status,'stage':stage,'winerror':int(error or 0)} if diagnostic else status
+    if os.name!='nt': return result('blocked','platform')
     if not within(record.path,root) or protected(record.path) or not path_chain_safe(record.path):
-        return 'blocked'
+        return result('blocked','path or ancestry')
     try:
-        if not record.matches(record.path.lstat()): return 'changed'
-    except OSError: return 'changed'
+        if not record.matches(record.path.lstat()): return result('changed','snapshot')
+    except OSError as exc:return result('changed','snapshot unavailable',getattr(exc,'winerror',0))
     import ctypes as c
     from ctypes import wintypes as w
     k=c.WinDLL('kernel32',use_last_error=True)
@@ -357,51 +363,61 @@ def windows_file_operation(record,root,delete=False):
         _fields_=[('attr',w.DWORD),('created',w.FILETIME),('accessed',w.FILETIME),('written',w.FILETIME),
                   ('serial',w.DWORD),('size_hi',w.DWORD),('size_lo',w.DWORD),
                   ('links',w.DWORD),('index_hi',w.DWORD),('index_lo',w.DWORD)]
-    class Disposition(c.Structure): _fields_=[('delete',w.BOOL)]
+    class Disposition(c.Structure): _fields_=[('delete',c.c_ubyte)]
     k.CreateFileW.argtypes=[w.LPCWSTR,w.DWORD,w.DWORD,c.c_void_p,w.DWORD,w.DWORD,w.HANDLE]
     k.CreateFileW.restype=w.HANDLE
     k.GetFileInformationByHandle.argtypes=[w.HANDLE,c.POINTER(Info)]
+    k.GetFileInformationByHandle.restype=w.BOOL
     k.GetFinalPathNameByHandleW.argtypes=[w.HANDLE,w.LPWSTR,w.DWORD,w.DWORD]
     k.GetFinalPathNameByHandleW.restype=w.DWORD
     k.SetFileInformationByHandle.argtypes=[w.HANDLE,c.c_int,c.c_void_p,w.DWORD]
-    k.CloseHandle.argtypes=[w.HANDLE]
-    # Exclusive sharing prevents concurrent ordinary handles. Never force-close other apps.
+    k.SetFileInformationByHandle.restype=w.BOOL
+    k.CloseHandle.argtypes=[w.HANDLE];k.CloseHandle.restype=w.BOOL
+    # DELETE + READ_ATTRIBUTES; exclusive sharing; OPEN_EXISTING, OPEN_REPARSE_POINT.
     h=k.CreateFileW(str(record.path),0x10000|0x80,0,None,3,0x00200000,None)
-    if h in (None,c.c_void_p(-1).value): return 'locked_or_denied'
-    result='blocked'
+    if h in (None,c.c_void_p(-1).value): return result('locked_or_denied','open exclusive handle',c.get_last_error())
+    marked=False;closed=False;close_error=0
     try:
-        info=Info(); buf=c.create_unicode_buffer(32768)
-        if not k.GetFileInformationByHandle(h,c.byref(info)): return 'locked_or_denied'
+        info=Info();buf=c.create_unicode_buffer(32768)
+        if not k.GetFileInformationByHandle(h,c.byref(info)):return result('locked_or_denied','file handle metadata',c.get_last_error())
         n=k.GetFinalPathNameByHandleW(h,buf,len(buf),0)
-        if not n or n>=len(buf): return 'blocked'
+        if not n or n>=len(buf):return result('blocked','canonical path',c.get_last_error())
         final=buf.value
-        if final.startswith('\\\\?\\UNC\\'): return 'blocked'
-        if final.startswith('\\\\?\\'): final=final[4:]
-        if norm(final)!=norm(record.path) or not within(final,root) or protected(final): return 'blocked'
-        if info.attr&(REPARSE|0x10|1|2|4|0x1000|0x40000|0x400000) or info.links!=1: return 'blocked'
-        ino=(info.index_hi<<32)|info.index_lo
-        size=(info.size_hi<<32)|info.size_lo
-        stamp=((info.written.dwHighDateTime<<32)|info.written.dwLowDateTime)*100-11644473600000000000
-        created=((info.created.dwHighDateTime<<32)|info.created.dwLowDateTime)*100-11644473600000000000
-        if ino!=record.ino or size!=record.size or abs(stamp-record.mtime_ns)>100 or (record.birth_ns and abs(created-record.birth_ns)>100):
-            return 'changed'
-        # Revalidate lexical ancestry after acquiring handle; only this exact handle is marked.
-        if not path_chain_safe(record.path.parent): return 'blocked'
-        if not delete: return 'verified'
+        if final.startswith('\\\\?\\UNC\\'):return result('blocked','network path')
+        if final.startswith('\\\\?\\'):final=final[4:]
+        if norm(final)!=norm(record.path) or not within(final,root) or protected(final):return result('blocked','canonical path mismatch')
+        if info.attr&(REPARSE|0x10|1|2|4|0x1000|0x40000|0x400000) or info.links!=1:return result('blocked','attributes or hard links')
+        ino=(info.index_hi<<32)|info.index_lo;size=(info.size_hi<<32)|info.size_lo
+        stamp=lambda ft:((ft.dwHighDateTime<<32)|ft.dwLowDateTime)*100-11644473600000000000
+        if ino!=record.ino or size!=record.size or abs(stamp(info.written)-record.mtime_ns)>100 or (record.birth_ns and abs(stamp(info.created)-record.birth_ns)>100):
+            return result('changed','handle identity or timestamps')
+        if not path_chain_safe(record.path.parent):return result('blocked','parent changed')
+        if not delete:return result('verified','exclusive handle verified')
         disposition=Disposition(True)
-        if k.SetFileInformationByHandle(h,4,c.byref(disposition),c.sizeof(disposition)):
-            result='deleted'
-        else: result='locked_or_denied'
-    finally: k.CloseHandle(h)
-    # Delete-on-close may be delayed; do not claim success if the path is still present.
-    if result=='deleted' and record.path.exists(): return 'not_confirmed'
-    return result
+        if not k.SetFileInformationByHandle(h,4,c.byref(disposition),c.sizeof(disposition)):
+            return result('locked_or_denied','mark delete disposition',c.get_last_error())
+        marked=True
+    finally:
+        closed=bool(k.CloseHandle(h))
+        if not closed:close_error=c.get_last_error()
+    if not marked or not closed:return result('not_confirmed','close deletion handle',close_error)
+    # Verify absence without swallowing access-denied (Path.exists may hide it).
+    try:
+        current=record.path.lstat()
+    except FileNotFoundError:return result('deleted','path absent after handle close')
+    except OSError as exc:return result('not_confirmed','verify deletion',getattr(exc,'winerror',0))
+    if (current.st_dev,current.st_ino)!=(record.dev,record.ino):
+        return result('recreated','different file now occupies path; not removed')
+    return result('not_confirmed','original path still present')
 
 def windows_probe(record,root):
     return windows_file_operation(record,root,False)
 
 def windows_unlink(record,root):
     return windows_file_operation(record,root,True)
+
+def windows_cleanup_result(record,root):
+    return windows_file_operation(record,root,True,diagnostic=True)
 
 def fixture_probe(record,root):
     if not within(record.path,root) or protected(record.path) or not path_chain_safe(record.path): return 'blocked'
@@ -435,7 +451,7 @@ class Auditor:
         self.log_dir=Path(log_dir) if log_dir else None
         self.cleanup_enabled=bool(cleanup_enabled)
         self.lock=threading.RLock(); self.cancel=threading.Event(); self.state={'phase':'idle','message':'Ready','rows':[],'drives':[],'discovery':[],'cleanup_enabled':self.cleanup_enabled}
-        self.manifests={}; self.rules={}; self.plan=None; self.scan_id=None
+        self.manifests={}; self.rules={}; self.plan=None; self.scan_id=None; self.exclusions=()
     def status(self):
         with self.lock: return json.loads(json.dumps(self.state))
     def _progress(self,msg):
@@ -444,11 +460,11 @@ class Auditor:
         if not self.log_dir: return
         try:
             parent=next((p for p in (self.log_dir,*self.log_dir.parents) if p.exists()),None)
-            if parent is None or not path_chain_safe(parent): raise OSError()
+            if protected(self.log_dir) or parent is None or not path_chain_safe(parent): raise OSError()
             self.log_dir.mkdir(parents=True,exist_ok=True)
             if not path_chain_safe(self.log_dir): raise OSError()
             path=self.log_dir/(datetime.date.today().isoformat()+'.jsonl')
-            if path.exists() and (not path_chain_safe(path) or path.stat().st_nlink!=1 or path.stat().st_size>5_000_000): raise OSError()
+            if path.exists() and (not path_chain_safe(path) or not is_regular(path.lstat()) or path.stat().st_nlink!=1 or path.stat().st_size>5_000_000): raise OSError()
             with path.open('a',encoding='utf-8') as f:
                 f.write(json.dumps({'time':datetime.datetime.now().astimezone().isoformat(),'event':kind,**payload},ensure_ascii=False)+'\n')
         except OSError:
@@ -458,12 +474,13 @@ class Auditor:
         # No individual filenames. Exact candidate folders stay local in UI and report.
         payload={k:s.get(k) for k in ('scan_id','drives','metrics','rows','discovery_status','cleanup')}
         payload['phase']=s.get('phase')
+        if payload.get('cleanup'):payload['cleanup'].pop('file_results',None)
         payload['hierarchy_summary']=[{k:v for k,v in item.items() if k not in ('tree','largest_types','largest_folders')} for item in s.get('hierarchy',[])]
         self._log(kind,payload)
     def start_scan(self,deep=False,exclusions=(),custom_paths=(),deep_budget='standard',include_removable=False,allocation=False):
         with self.lock:
             if self.state['phase'] in ('scanning','cleaning'): raise ValueError('Another job is running.')
-            self.cancel.clear(); self.scan_id=secrets.token_hex(16); self.plan=None
+            self.cancel.clear(); self.scan_id=secrets.token_hex(16); self.plan=None; self.exclusions=tuple(exclusions)
             self.include_removable=bool(deep and include_removable)
             self.manifests={}; self.rules={}
             self.state={'phase':'scanning','message':'Preparing metadata audit','scan_id':self.scan_id,
@@ -550,6 +567,7 @@ class Auditor:
                 if batch: rows.append({'id':i,'label':rule.label,'path':str(rule.path),'files':len(batch),'bytes':sum(f.size for f in batch)})
             if not records:raise ValueError('No files passed the fresh native preview checks. Rescan.')
             self.plan={'token':secrets.token_urlsafe(32),'records':records,'expires':time.monotonic()+PLAN_TTL,'scan_id':scan_id}
+            self._log('preview',{'scan_id':scan_id,'files':len(records),'rejected':rejected})
             return {'token':self.plan['token'],'rows':rows,'files':files,'rejected':rejected,'remaining':total-attempted,'expires_seconds':PLAN_TTL}
     def start_cleanup(self,token,phrase,file_ids=None):
         with self.lock:
@@ -566,34 +584,52 @@ class Auditor:
             for fid in file_ids:
                 i,rec=records[fid];batches.setdefault(i,[]).append(rec)
             self.plan=None; self.cancel.clear()
-            self.state.update(phase='cleaning',message='Validating selected snapshot; no unselected files will be touched')
+            self.state.update(phase='cleaning',message='Validating selected snapshot; no unselected files will be touched',cleanup=None,cleanup_progress={'done':0,'total':len(file_ids)})
+            self._log('cleanup_request',{'scan_id':self.scan_id,'selected':len(file_ids)})
             threading.Thread(target=self._cleanup,args=(batches,),daemon=True).start()
     def _cleanup(self,batches):
-        totals=[]; before=self._volumes()
+        totals=[]; before=[]; details=[];total=sum(len(v) for v in batches.values());done=0
+        failed=False
+        try:before=self._volumes()
+        except Exception:pass
         try:
             for i,records in batches.items():
-                rule=self.rules[i]
-                root=rule.path
-                stats={'id':i,'label':rule.label,'path':str(root),'deleted':0,'logical_bytes':0,
-                       'changed':0,'blocked':0,'locked_or_denied':0,'not_confirmed':0,'cancelled':0}
-                for pos,rec in enumerate(records):
-                    if self.cancel.is_set():
-                        stats['cancelled']+=len(records)-pos; break
-                    if pos%100==0: self._progress(f'Cleaning {rule.label}: {pos}/{len(records)}')
-                    # The immutable scan snapshot, rule constraints and current filesystem all must match.
-                    if rule.mode!='auto' or not within(rec.path,root) or protected(rec.path) or rec.path.suffix.casefold() not in rule.extensions:
-                        outcome='blocked'
-                    else: outcome=self.unlink(rec,root)
-                    if outcome not in ('deleted','changed','blocked','locked_or_denied','not_confirmed'): outcome='blocked'
-                    stats[outcome]+=1
-                    if outcome=='deleted': stats['logical_bytes']+=rec.size
+                rule=self.rules[i];root=rule.path
+                stats={'id':i,'label':rule.label,'path':str(root),'selected':len(records),'deleted':0,'logical_bytes':0,
+                       'changed':0,'blocked':0,'locked_or_denied':0,'not_confirmed':0,'recreated':0,'cancelled':0,'error':0}
                 totals.append(stats)
-            after=self._volumes()
-            with self.lock:
-                self.manifests={}; self.plan=None
-                self.state.update(phase='cleaned',message='Cleanup finished; rescan to refresh candidates',
-                     drives=after,cleanup={'rows':totals,'before':before,'after':after,'cancelled':self.cancel.is_set()})
-                self._record('cleanup')
-        except Exception:
-            with self.lock:
-                self.manifests={}; self.plan=None;self.state.update(phase='error',message='Cleanup interrupted; some selected files may already have been removed. Rescan.',cleanup={'rows':totals,'before':before,'after':self._volumes()})
+                for rec in records:
+                    detail={'path':str(rec.path),'rule_id':i,'bytes':rec.size,'outcome':'error','stage':'unexpected operation failure','winerror':0}
+                    try:
+                        if self.cancel.is_set():detail.update(outcome='cancelled',stage='cancelled before operation')
+                        elif (rule.mode!='auto' or not within(rec.path,root) or protected(rec.path)
+                              or any(within(rec.path,x) for x in self.exclusions)
+                              or any(blocked_name(x) for x in rec.path.relative_to(root).parts)
+                              or rec.path.suffix.casefold() not in rule.extensions):
+                            detail.update(outcome='blocked',stage='cleanup policy')
+                        elif self.unlink is windows_unlink:detail.update(windows_cleanup_result(rec,root))
+                        else:detail.update(outcome=self.unlink(rec,root),stage='fixture filesystem operation')
+                    except (OSError,RuntimeError,ValueError) as exc:
+                        detail['winerror']=getattr(exc,'winerror',0) or 0
+                    outcome=detail['outcome']
+                    if outcome not in stats or outcome in ('id','label','path','selected','logical_bytes'):
+                        outcome='error';detail['outcome']=outcome
+                    stats[outcome]+=1
+                    if outcome=='deleted':stats['logical_bytes']+=rec.size
+                    details.append(detail);done+=1
+                    with self.lock:
+                        self.state['cleanup_progress']={'done':done,'total':total}
+                        self.state['message']=f'Processed {done}/{total} selected files'
+        except Exception:failed=True
+        try:after=self._volumes()
+        except Exception:after=before
+        removed=sum(x['deleted'] for x in totals)
+        with self.lock:
+            self.manifests={};self.plan=None
+            msg=(f'{removed} of {total} selected files confirmed removed. Rescan to refresh candidates.' if not failed
+                 else 'Cleanup interrupted; inspect results and rescan.')
+            if not failed and removed==0:msg='No files were removed. Review individual outcomes below; no protection was bypassed.'
+            self.state.update(phase='error' if failed else 'cleaned',message=msg,drives=after,
+                cleanup={'rows':totals,'before':before,'after':after,'cancelled':self.cancel.is_set(),
+                         'selected':total,'removed':removed,'file_results':details,'interrupted':failed})
+            self._record('cleanup')

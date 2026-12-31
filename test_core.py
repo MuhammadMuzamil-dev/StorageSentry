@@ -176,6 +176,43 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual([f['path'] for f in p['files']],[str(self.af)])
         self.assertTrue(log.exists())
 
+    def test_zero_removed_reports_reason_and_no_path_in_log(self):
+        self.e.unlink=lambda rec,root:'locked_or_denied'
+        s=self.scan();p=self.e.create_plan(s['scan_id'],['a'])
+        self.e.start_cleanup(p['token'],'CLEAN SELECTED',[f['id'] for f in p['files']]);s=self.wait(('cleaned',))
+        self.assertEqual(s['cleanup']['removed'],0)
+        self.assertIn('No files were removed',s['message'])
+        self.assertEqual(s['cleanup']['file_results'][0]['outcome'],'locked_or_denied')
+        self.assertTrue(self.af.exists())
+        log=''.join(p.read_text() for p in (self.root/'logs').glob('*.jsonl'))
+        self.assertIn('cleanup_request',log);self.assertNotIn('a.zip',log)
+
+    def test_volume_telemetry_failure_does_not_stall_cleanup(self):
+        s=self.scan();p=self.e.create_plan(s['scan_id'],['a'])
+        def unavailable():raise OSError('fixture only')
+        self.e.volumes_fn=unavailable
+        self.e.start_cleanup(p['token'],'CLEAN SELECTED',[f['id'] for f in p['files']]);s=self.wait(('cleaned',))
+        self.assertEqual(s['cleanup']['removed'],1);self.assertFalse(self.af.exists())
+
+    def test_sensitive_root_and_trailing_alias(self):
+        from core import blocked_name
+        self.assertTrue(blocked_name('private'))
+        self.assertTrue(blocked_name('confidential. '))
+        self.assertTrue(blocked_name('id.pem',True))
+        self.assertFalse(custom_allowed(self.root/'private',[{'drive':str(self.root)}],self.root/'User'))
+
+    def test_cleanup_exception_does_not_skip_remaining_selected(self):
+        more=self.a/'more.zip';more.write_bytes(b'fixture')
+        def operation(rec,root):
+            if rec.path==self.af:raise OSError('dummy failure')
+            return safe_unlink_test(rec,root)
+        self.e.unlink=operation
+        s=self.scan();p=self.e.create_plan(s['scan_id'],['a'])
+        self.e.start_cleanup(p['token'],'CLEAN SELECTED',[f['id'] for f in p['files']]);s=self.wait(('cleaned',))
+        self.assertEqual(s['cleanup']['removed'],1)
+        self.assertTrue(self.af.exists());self.assertFalse(more.exists())
+        self.assertEqual(s['cleanup']['rows'][0]['error'],1)
+
     def test_http_local_auth_and_cleanup_flow(self):
         token=secrets.token_urlsafe(20)
         server=LocalServer(self.e,token)
@@ -233,6 +270,30 @@ class WindowsNativeTests(unittest.TestCase):
             finally:k.CloseHandle(handle)
             self.assertEqual(windows_probe(rec,root),'verified')
             self.assertTrue(f.exists())
+    def test_native_auditor_selected_cleanup_fixture(self):
+        with tempfile.TemporaryDirectory(prefix='StorageSentryNativeJob-') as d:
+            root=Path(d);cache=root/'cache';cache.mkdir()
+            selected=cache/'selected.zip';unselected=cache/'unselected.zip';changed=cache/'changed.zip'
+            for f in (selected,unselected,changed):f.write_bytes(b'fixture only')
+            volumes=lambda:[{'drive':str(root),'total':1000,'used':100,'free':900}]
+            engine=Auditor(lambda:[Rule('fixture','Fixture',cache,'auto','fixture',0,('.zip',))],volumes,lambda:{})
+            def wait(phase):
+                deadline=time.monotonic()+10
+                while time.monotonic()<deadline:
+                    s=engine.status()
+                    if s['phase']==phase:return s
+                    if s['phase']=='error':self.fail('Native fixture worker failed')
+                    time.sleep(.02)
+                self.fail('Native fixture worker timed out')
+            engine.start_scan();s=wait('ready')
+            p=engine.create_plan(s['scan_id'],['fixture'])
+            self.assertEqual(len(p['files']),3)
+            changed.write_bytes(b'changed after preview')
+            ids=[f['id'] for f in p['files'] if Path(f['path']).name in ('selected.zip','changed.zip')]
+            engine.start_cleanup(p['token'],'CLEAN SELECTED',ids);s=wait('cleaned')
+            self.assertEqual(s['cleanup']['removed'],1)
+            self.assertFalse(selected.exists());self.assertTrue(unselected.exists());self.assertTrue(changed.exists())
+            self.assertEqual({r['outcome'] for r in s['cleanup']['file_results']},{'deleted','changed'})
     def test_native_changed_file_fixture(self):
         with tempfile.TemporaryDirectory(prefix='StorageSentryNativeTest-') as d:
             root=Path(d);f=root/'fixture.zip';f.write_bytes(b'fixture')
