@@ -168,6 +168,8 @@ class FixtureTests(unittest.TestCase):
             self.assertEqual(req('/api/state',origin='http://evil.invalid')[0],403)
             self.assertEqual(req('/api/state',host='evil.invalid')[0],403)
             self.assertEqual(req('/api/cleanup',{'token':'x','phrase':'CLEAN SELECTED'})[0],400)
+            self.assertEqual(req('/api/scan',{'deep':True,'deep_budget':'bad'})[0],400)
+            self.assertEqual(req('/api/scan',{'deep':True,'allocation':'true'})[0],400)
             self.assertEqual(req('/api/scan',{'deep':False})[0],202)
             s=self.wait()
             self.assertEqual(req('/api/plan',{'scan_id':s['scan_id'],'ids':['m']})[0],400)

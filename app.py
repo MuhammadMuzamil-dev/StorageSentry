@@ -7,7 +7,7 @@ from core import Auditor, path_chain_safe, protected
 
 ROOT=Path(__file__).resolve().parent
 MAX_BODY=32_768
-QA_FILES=('core.py','app.py','index.html','ui.js','style.css','test_core.py','validate_windows.py')
+QA_FILES=('core.py','deep_audit.py','app.py','index.html','ui.js','style.css','test_core.py','test_deep.py','test_ui.js','validate_windows.py')
 
 def fingerprint():
     h=hashlib.sha256()
@@ -20,6 +20,26 @@ def qa_passed():
         p=ROOT/'windows_qa_pass.json'
         return path_chain_safe(p) and json.loads(p.read_text(encoding='utf-8')).get('fingerprint')==fingerprint()
     except (OSError,ValueError,AttributeError): return False
+
+def compare_audits(audits):
+    audits=sorted(audits,key=lambda x:x.get('time',''),reverse=True)
+    if len(audits)<2:return None
+    a,b=audits[:2]
+    old={r.get('id'):r for r in b.get('rows',[]) or [] if r.get('status') in ('complete','not present')}
+    caches=[]
+    for r in a.get('rows',[]) or []:
+        prev=old.get(r.get('id'))
+        if not prev or r.get('status') not in ('complete','not present') or prev.get('path')!=r.get('path'):continue
+        delta=r.get('bytes',0)-prev.get('bytes',0)
+        if delta:caches.append({'label':r.get('label'),'delta':delta})
+    drives=[]
+    prior={d['drive']:d for d in b.get('drives',[]) or []}
+    for d in a.get('drives',[]) or []:
+        old_drive=prior.get(d['drive'])
+        if old_drive and d.get('total')==old_drive.get('total'):
+            drives.append({'drive':d['drive'],'used_delta':d['used']-old_drive['used']})
+    return {'from':b['time'],'to':a['time'],'drives':drives,
+            'caches':sorted(caches,key=lambda x:-abs(x['delta']))[:15]}
 
 class LocalServer(ThreadingHTTPServer):
     daemon_threads=True
@@ -73,7 +93,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.path=='/api/state': return self._send(200,e.status())
             if self.path=='/api/scan':
-                if set(body)-{'deep','exclusions','custom_paths'} or not isinstance(body.get('deep',False),bool): raise ValueError('Invalid scan options')
+                if set(body)-{'deep','exclusions','custom_paths','deep_budget','include_removable','allocation'} or not isinstance(body.get('deep',False),bool): raise ValueError('Invalid scan options')
+                if body.get('deep_budget','standard') not in ('standard','extended') or any(not isinstance(body.get(k,False),bool) for k in ('include_removable','allocation')): raise ValueError('Invalid deep audit options')
                 exclusions=body.get('exclusions',[])
                 if not isinstance(exclusions,list) or len(exclusions)>50 or any(not isinstance(x,str) or len(x)>1024 for x in exclusions): raise ValueError('Invalid exclusions')
                 cleaned=[]
@@ -88,7 +109,7 @@ class Handler(BaseHTTPRequestHandler):
                     p=Path(x.strip())
                     if not p.is_absolute() or '\x00' in x or not x.strip(): raise ValueError('Selected paths must be absolute folders.')
                     selected.append(p)
-                e.start_scan(body.get('deep',False),tuple(cleaned),tuple(selected));return self._send(202,{'ok':True})
+                e.start_scan(body.get('deep',False),tuple(cleaned),tuple(selected),body.get('deep_budget','standard'),body.get('include_removable',False),body.get('allocation',False));return self._send(202,{'ok':True})
             if self.path=='/api/cancel':
                 e.cancel.set();return self._send(200,{'ok':True})
             if self.path=='/api/plan':
@@ -110,7 +131,7 @@ class Handler(BaseHTTPRequestHandler):
                 if os.name!='nt': raise ValueError('Windows only')
                 os.startfile('ms-settings:storagesense');return self._send(200,{'ok':True})
             if self.path=='/api/history':
-                history=[]
+                history=[]; audits=[]
                 if e.log_dir and path_chain_safe(e.log_dir):
                     # Local-only, bounded read of this application's own logs.
                     for p in sorted(e.log_dir.glob('????-??-??.jsonl'),reverse=True)[:14]:
@@ -121,9 +142,13 @@ class Handler(BaseHTTPRequestHandler):
                                 history.append({'time':v.get('time'),'event':v.get('event'),
                                                 'drives':v.get('drives') or [],
                                                 'cache_bytes':sum(r.get('bytes',0) for r in (v.get('rows') or []))})
+                                if v.get('event')=='audit' and v.get('time') and v.get('phase','ready')=='ready':
+                                    audits.append(v)
+                                    audits.sort(key=lambda x:x.get('time',''),reverse=True)
+                                    del audits[2:]
                         except (OSError,ValueError,TypeError): continue
                 history.sort(key=lambda x:x.get('time') or '',reverse=True)
-                return self._send(200,{'history':history[:100]})
+                return self._send(200,{'history':history[:100],'growth':compare_audits(audits)})
             if self.path=='/api/exit':
                 if e.status()['phase'] in ('scanning','cleaning'): raise ValueError('Cancel or finish the active job first.')
                 self._send(200,{'ok':True});threading.Thread(target=self.server.shutdown,daemon=True).start();return

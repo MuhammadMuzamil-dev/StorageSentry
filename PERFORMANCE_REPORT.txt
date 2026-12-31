@@ -1,0 +1,3 @@
+Synthetic Linux filesystem fixture benchmark; excludes Python baseline, OS memory/cache and Windows-native API overhead. Not target-PC performance.
+20,000 files / 200 child folders, allocation=False: 0.937 s; peak traced Python allocations 0.81 MiB; exact fixture logical total verified.
+20,000 files / 200 child folders, allocation=True: 0.992 s; peak traced Python allocations 0.82 MiB; exact fixture logical total verified.

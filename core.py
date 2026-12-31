@@ -100,6 +100,9 @@ def windows_rules():
         Rule('windows-temp','Windows temporary files',win/'Temp','manual','Use Windows Storage > Temporary files; do not manually touch protected Windows folders.',action='Windows Storage settings'),
         Rule('update','Windows Update downloads',win/'SoftwareDistribution'/'Download','manual','Managed by Windows; use built-in Storage settings, not manual deletion.',action='Windows Storage settings'),
         Rule('shader','DirectX shader cache',local/'D3DSCache','manual','Use Windows Temporary files > DirectX Shader Cache.',action='Windows Storage settings'),
+        Rule('electron-builder','Electron Builder downloads',local/'electron-builder'/'Cache','auto','Only old .zip/.7z archives; close all builds and installers. Dependencies may need redownloading.',1,('.zip','.7z')),
+        Rule('npm-logs','npm diagnostic logs',local/'npm-cache'/'_logs','manual','Diagnostic logs may be useful for troubleshooting. Review locally, do not delete active logs.'),
+
         Rule('yarn','Yarn download cache',local/'Yarn'/'Cache','manual','Confirm the package manager version and cache location before cleanup.',action='yarn cache clean'),
         Rule('pnpm','pnpm store',local/'pnpm'/'store','manual','Use the package manager; prune can require future redownloads.',action='pnpm store prune'),
         Rule('playwright','Playwright browser binaries',local/'ms-playwright','info','Can be required by active automation. Not eligible for deletion.'),
@@ -125,6 +128,34 @@ def windows_rules():
                        'Browser controls: select Cached images and files only; leave cookies and passwords unchecked.',
                        action='chrome://settings/clearBrowserData' if browser=='Chrome' else 'edge://settings/clearBrowserData'))
     return rules
+
+def candidate_metadata(p, cached, rule, cutoff, *, windows=None, stat_fn=None):
+    """Never trust Windows DirEntry.stat identity (three zero fields by design).
+    Only query actual file metadata after cheap age/extension safety checks.
+    Returns a primary deterministic reason and, if eligible, fresh metadata.
+    """
+    if windows is None: windows=os.name=='nt'
+    if stat_fn is None: stat_fn=lambda path:os.stat(path,follow_symlinks=False)
+    def basic(st):
+        attrs=getattr(st,'st_file_attributes',0)
+        if not is_regular(st) or attrs&(REPARSE|0x2|0x4|0x1000|0x40000|0x400000): return 'protected_attribute'
+        if st.st_mtime_ns>cutoff or st.st_ctime_ns>cutoff: return 'age'
+        if p.suffix.casefold() not in rule.extensions: return 'extension'
+        if attrs&1: return 'readonly_attribute'
+        return None
+    reason=basic(cached)
+    if reason: return reason,None
+    try:
+        actual=stat_fn(p) if windows else cached
+    except OSError:
+        return 'identity_unavailable',None
+    reason=basic(actual)
+    if reason: return reason,None
+    if (actual.st_size,actual.st_mtime_ns,actual.st_ctime_ns)!=(cached.st_size,cached.st_mtime_ns,cached.st_ctime_ns):
+        return 'changed_during_scan',None
+    if actual.st_ino==0 or actual.st_nlink<1: return 'identity_unavailable',None
+    if actual.st_nlink!=1: return 'hard_link',None
+    return 'candidate',actual
 
 def scan_rule(rule, cancel, deadline, *, max_files=MAX_FILES, max_depth=MAX_DEPTH, discovery=False, exclusions=()):
     """Return aggregate metadata plus in-memory manifest. No file contents read."""
@@ -159,15 +190,13 @@ def scan_rule(rule, cancel, deadline, *, max_files=MAX_FILES, max_depth=MAX_DEPT
                     visited+=1
                     if cancel.is_set() or time.monotonic()>deadline or visited>=max_files:
                         row['status']='partial'; break
-                    if blocked_name(ent.name,discovery):
+                    p=Path(ent.path)
+                    if blocked_name(ent.name,discovery) or protected(p) or not within(p,root) or any(within(p,x) for x in exclusions):
                         row['skipped']+=1; continue
                     try:
                         s=ent.stat(follow_symlinks=False)
                         attrs=getattr(s,'st_file_attributes',0)
                         if stat.S_ISLNK(s.st_mode) or attrs&REPARSE or (discovery and attrs&HIDDEN_SYSTEM):
-                            row['skipped']+=1; continue
-                        p=Path(ent.path)
-                        if protected(p) or not within(p,root) or any(within(p,x) for x in exclusions):
                             row['skipped']+=1; continue
                         if stat.S_ISDIR(s.st_mode):
                             stack.append((p,depth+1)); continue
@@ -177,13 +206,9 @@ def scan_rule(rule, cancel, deadline, *, max_files=MAX_FILES, max_depth=MAX_DEPT
                         # Count metadata-only decisions, using exactly the existing predicates.
                         # Each measured file gets one primary reason; excluded entries are separate.
                         if rule.mode!='auto': reason='manual' if rule.mode=='manual' else 'read_only'
-                        elif s.st_nlink!=1 or s.st_ino==0: reason='link_or_identity'
-                        elif s.st_mtime_ns>cutoff or s.st_ctime_ns>cutoff: reason='age'
-                        elif p.suffix.casefold() not in rule.extensions: reason='extension'
-                        elif attrs&1: reason='readonly_attribute'
                         else:
-                            reason='candidate'
-                            manifest.append(FileRecord.from_stat(p,s))
+                            reason,actual=candidate_metadata(p,s,rule,cutoff)
+                            if reason=='candidate': manifest.append(FileRecord.from_stat(p,actual))
                         counts=row['eligibility_reasons']
                         counts[reason]=counts.get(reason,0)+1
                     except OSError: row['errors']+=1
@@ -196,8 +221,8 @@ def scan_rule(rule, cancel, deadline, *, max_files=MAX_FILES, max_depth=MAX_DEPT
     row['eligible_bytes']=sum(x.size for x in manifest)
     return row,manifest
 
-def volume_overview():
-    """Native Windows fixed-drive enumeration; no mapped network/removable drives."""
+def volume_overview(include_removable=False):
+    """Native Windows fixed and optionally removable drives; never network/optical."""
     if os.name!='nt': return []
     import ctypes as c
     from ctypes import wintypes as w
@@ -209,7 +234,8 @@ def volume_overview():
     for i in range(26):
         if not mask&(1<<i): continue
         root=chr(65+i)+':\\'
-        if k.GetDriveTypeW(root)!=3: continue
+        dtype=k.GetDriveTypeW(root)
+        if dtype!=3 and not (include_removable and dtype==2): continue
         try:
             buf=c.create_unicode_buffer(1024)
             ok=k.GetVolumeNameForVolumeMountPointW(root,buf,len(buf))
@@ -218,7 +244,7 @@ def volume_overview():
             if ident in seen: continue
             seen.add(ident)
             v=shutil.disk_usage(root)
-            drives.append({'drive':root,'total':v.total,'free':v.free,'used':v.used})
+            drives.append({'drive':root,'total':v.total,'free':v.free,'used':v.used,'drive_type':'removable' if dtype==2 else 'fixed'})
         except OSError: continue
     return drives
 
@@ -348,7 +374,7 @@ def windows_unlink(record,root):
         if final.startswith('\\\\?\\UNC\\'): return 'blocked'
         if final.startswith('\\\\?\\'): final=final[4:]
         if norm(final)!=norm(record.path) or not within(final,root) or protected(final): return 'blocked'
-        if info.attr&(REPARSE|0x10|1) or info.links!=1: return 'blocked'
+        if info.attr&(REPARSE|0x10|1|2|4|0x1000|0x40000|0x400000) or info.links!=1: return 'blocked'
         ino=(info.index_hi<<32)|info.index_lo
         size=(info.size_hi<<32)|info.size_lo
         stamp=((info.written.dwHighDateTime<<32)|info.written.dwLowDateTime)*100-11644473600000000000
@@ -393,18 +419,24 @@ class Auditor:
     def _record(self,kind):
         s=self.status()
         # No individual filenames. Exact candidate folders stay local in UI and report.
-        self._log(kind,{k:s.get(k) for k in ('scan_id','drives','metrics','rows','discovery','discovery_status','cleanup')})
-    def start_scan(self,deep=False,exclusions=(),custom_paths=()):
+        payload={k:s.get(k) for k in ('scan_id','drives','metrics','rows','discovery_status','cleanup')}
+        payload['phase']=s.get('phase')
+        payload['hierarchy_summary']=[{k:v for k,v in item.items() if k not in ('tree','largest_types','largest_folders')} for item in s.get('hierarchy',[])]
+        self._log(kind,payload)
+    def start_scan(self,deep=False,exclusions=(),custom_paths=(),deep_budget='standard',include_removable=False,allocation=False):
         with self.lock:
             if self.state['phase'] in ('scanning','cleaning'): raise ValueError('Another job is running.')
             self.cancel.clear(); self.scan_id=secrets.token_hex(16); self.plan=None
+            self.include_removable=bool(deep and include_removable)
             self.manifests={}; self.rules={}
             self.state={'phase':'scanning','message':'Preparing metadata audit','scan_id':self.scan_id,
                         'rows':[],'drives':[],'discovery':[],'cleanup_enabled':self.cleanup_enabled}
-            threading.Thread(target=self._scan,args=(deep,exclusions,custom_paths),daemon=True).start()
-    def _scan(self,deep,exclusions,custom_paths):
+            threading.Thread(target=self._scan,args=(deep,exclusions,custom_paths,deep_budget,allocation),daemon=True).start()
+    def _volumes(self):
+        return self.volumes_fn(getattr(self,'include_removable',False)) if self.volumes_fn is volume_overview else self.volumes_fn()
+    def _scan(self,deep,exclusions,custom_paths,deep_budget,allocation):
         try:
-            drives=self.volumes_fn()
+            drives=self._volumes()
             with self.lock: self.state['drives']=drives
             self._progress('Reading Windows memory diagnostics')
             metrics=self.metrics_fn()
@@ -418,11 +450,31 @@ class Auditor:
                 with self.lock:
                     self.rules[rule.id]=rule; self.manifests[rule.id]=mf
                     self.state['rows'].append(row)
-            if (deep or custom_paths) and not self.cancel.is_set():
-                rows,summary=discover(drives,self.cancel,self._progress,exclusions,custom_paths,include_roots=deep)
-                with self.lock: self.state.update(discovery=rows,discovery_status=summary)
+            if deep and not self.cancel.is_set():
+                from deep_audit import audit_volume, managed_areas
+                with self.lock: self.state.update(hierarchy=[],deep_status='running')
+                for vol in drives:
+                    if self.cancel.is_set(): break
+                    item=audit_volume(vol,self.cancel,self._progress,exclusions,budget=deep_budget,allocation=allocation)
+                    with self.lock: self.state['hierarchy'].append(item)
+                if not self.cancel.is_set() and os.name=='nt':
+                    with self.lock: self.state['managed_areas']=[]
+                    for item in managed_areas(drives,self.cancel,self._progress,exclusions,budget=deep_budget):
+                        with self.lock: self.state['managed_areas'].append(item)
+                with self.lock: self.state['deep_status']='cancelled' if self.cancel.is_set() else 'finished'
+            if custom_paths and not self.cancel.is_set():
+                from deep_audit import audit_volume
+                profile=Path(os.environ.get('USERPROFILE',str(Path.home())))
+                with self.lock: self.state['custom_hierarchy']=[]
+                for p in custom_paths:
+                    if self.cancel.is_set():break
+                    if not custom_allowed(p,drives,profile) or any(within(p,x) for x in exclusions) or not path_chain_safe(p):
+                        item={'drive':str(p),'status':'blocked by privacy policy','stop_reason':'excluded or inaccessible','tree':None}
+                    else:
+                        item=audit_volume({'drive':str(p)},self.cancel,self._progress,exclusions,budget=deep_budget,allocation=allocation)
+                    with self.lock: self.state['custom_hierarchy'].append(item)
             with self.lock:
-                self.state['drives']=self.volumes_fn()
+                self.state['drives']=self._volumes()
                 phase='cancelled' if self.cancel.is_set() else 'ready'
                 if phase=='cancelled': self.manifests={}
                 self.state.update(phase=phase,message='Read-only audit finished' if phase=='ready' else 'Scan cancelled; rescan before cleanup')
@@ -457,7 +509,7 @@ class Auditor:
             self.state.update(phase='cleaning',message='Validating selected snapshot; no unselected rows will be touched')
             threading.Thread(target=self._cleanup,args=(ids,),daemon=True).start()
     def _cleanup(self,ids):
-        totals=[]; before=self.volumes_fn()
+        totals=[]; before=self._volumes()
         try:
             for i in ids:
                 rule=self.rules[i]; records=self.manifests[i]
@@ -476,7 +528,7 @@ class Auditor:
                     stats[outcome]+=1
                     if outcome=='deleted': stats['logical_bytes']+=rec.size
                 totals.append(stats)
-            after=self.volumes_fn()
+            after=self._volumes()
             with self.lock:
                 self.manifests={}; self.plan=None
                 self.state.update(phase='cleaned',message='Cleanup finished; rescan to refresh candidates',
@@ -484,4 +536,4 @@ class Auditor:
                 self._record('cleanup')
         except Exception:
             with self.lock:
-                self.manifests={}; self.plan=None;self.state.update(phase='error',message='Cleanup interrupted; some selected files may already have been removed. Rescan.',cleanup={'rows':totals,'before':before,'after':self.volumes_fn()})
+                self.manifests={}; self.plan=None;self.state.update(phase='error',message='Cleanup interrupted; some selected files may already have been removed. Rescan.',cleanup={'rows':totals,'before':before,'after':self._volumes()})

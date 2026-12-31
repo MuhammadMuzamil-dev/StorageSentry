@@ -11,9 +11,9 @@ if __name__=='__main__':
     if ctypes.windll.shell32.IsUserAnAdmin():
         print('Run as normal user, not Administrator. No marker written.')
         sys.exit(1)
-    suite=unittest.defaultTestLoader.loadTestsFromName('test_core')
+    suite=unittest.defaultTestLoader.loadTestsFromNames(['test_core','test_deep'])
     result=unittest.TextTestRunner(verbosity=2).run(suite)
-    native_skipped=any('WindowsNativeTests' in str(test) for test,_ in result.skipped)
+    native_skipped=any('WindowsNative' in str(test) for test,_ in result.skipped)
     if not result.wasSuccessful() or native_skipped:
         print('QA failed or native checks skipped. Cleanup stays locked. Audit still works.')
         # Invalidate any old stamp without deleting arbitrary files.

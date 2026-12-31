@@ -2,7 +2,7 @@
 const token=location.hash.slice(1);
 const $=id=>document.getElementById(id);
 let state={phase:'idle',rows:[],drives:[],discovery:[]}, selected=new Set(), plan=null, lastScan=null;
-let polling=false, ended=false, lastRendered='', lastHistoryEvent='';
+let polling=false, ended=false, lastRendered='', lastHistoryEvent='', lastHierarchy='', lastCustom='', lastManaged='';
 const fmt=n=>{n=Number(n)||0;return n>=1073741824?(n/1073741824).toFixed(2)+' GiB':n>=1048576?(n/1048576).toFixed(1)+' MiB':n>=1024?(n/1024).toFixed(1)+' KiB':n+' B'};
 function node(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
 function clear(id){$(id).replaceChildren()}
@@ -20,20 +20,21 @@ function decisionReason(r){
  if(state.phase!=='ready')return 'Wait for a finished scan.';
  return 'Selectable: review and preview before confirming.';
 }
-const reasonLabels={manual:'Manual action',read_only:'Read-only',link_or_identity:'Multiple links or unknown identity',age:'Too recent (mtime/ctime)',extension:'Extension not allowed',readonly_attribute:'Read-only attribute',candidate:'Matched file policy'};
+const reasonLabels={manual:'Manual action',read_only:'Read-only',link_or_identity:'Old combined identity check',hard_link:'Multiple hard links',identity_unavailable:'Actual file ID unavailable',protected_attribute:'Protected / hidden / offline attribute',changed_during_scan:'Changed during scan',age:'Too recent (mtime/ctime)',extension:'Extension not allowed',readonly_attribute:'Read-only attribute',candidate:'Matched file policy'};
 function reasonSummary(r){
  if(r.mode!=='auto')return '';
  return Object.entries(r.eligibility_reasons||{}).filter(([,n])=>n>0).map(([key,n])=>(reasonLabels[key]||key)+': '+n.toLocaleString()).join(' · ');
 }
 function chosen(){return state.rows.filter(r=>selected.has(r.id)&&eligible(r))}
 function updateSelection(){
+ const candidates=state.rows.filter(r=>r.mode==='auto'&&r.status==='complete'&&r.eligible_files>0);const manual=state.rows.filter(r=>r.mode==='manual'&&r.status==='complete');$('candidate-summary').textContent=fmt(candidates.reduce((n,r)=>n+r.eligible_bytes,0))+' matching automatic candidates · '+fmt(manual.reduce((n,r)=>n+r.bytes,0))+' measured in manual-action locations (not guaranteed reclaimable)'+(state.cleanup_enabled?'':' · cleanup locked');
  const rows=chosen();$('selected-summary').textContent=rows.length+' selected categories · '+rows.reduce((n,r)=>n+r.eligible_files,0).toLocaleString()+' eligible files · '+fmt(rows.reduce((n,r)=>n+r.eligible_bytes,0));
  $('preview').disabled=!rows.length;
 }
 function openRow(r,parent){if(['not present','protected','protected or inaccessible'].includes(r.status))return;const b=node('button','Open folder','small');b.addEventListener('click',async()=>{try{await api('open',{id:r.id})}catch(e){message(e.message,true)}});parent.append(b)}
 function drawRows(){
  const filter=$('filter').value;clear('rows');
- let rows=state.rows.filter(r=>filter==='all'||filter==='eligible'&&eligible(r)||filter==='manual'&&r.mode==='manual'||filter==='present'&&r.status!=='not present');
+ let rows=state.rows.filter(r=>filter==='all'||filter==='eligible'&&r.mode==='auto'&&r.eligible_files>0||filter==='manual'&&r.mode==='manual'||filter==='present'&&r.status!=='not present');
  if(!rows.length){td(add($('rows'),'tr'),'No matching locations.').colSpan=5;updateSelection();return}
  rows.sort((a,b)=>b.bytes-a.bytes);
  for(const r of rows){
@@ -43,9 +44,41 @@ function drawRows(){
   td(tr,fmt(r.eligible_bytes)+' · '+r.eligible_files.toLocaleString(),'num');
   const decision=td(tr);add(decision,'span',r.mode.toUpperCase()+' · '+r.status,'tag '+r.mode);add(decision,'p',decisionReason(r),'small');add(decision,'p',r.note,'small');
   const reasons=reasonSummary(r);if(reasons)add(decision,'p',reasons,'small');if(r.withheld_candidates)add(decision,'p',r.withheld_candidates+' matched files withheld because scan coverage was incomplete.','small');
-  if(r.action)add(decision,'code',r.action,'path');if(r.errors||r.skipped)add(decision,'p',r.errors+' errors; '+r.skipped+' skipped entries','small');
+  if(r.action){add(decision,'code',r.action,'path');
+   if(r.action==='Windows Storage settings'){const b=add(decision,'button','Open Windows Storage','small');b.onclick=async()=>{try{await api('settings')}catch(e){message(e.message,true)}}}
+   else {const b=add(decision,'button','Copy instruction','small');b.onclick=async()=>{try{await navigator.clipboard.writeText(r.action);message('Instruction copied; review before running.')}catch(e){message('Copy manually from the displayed instruction.',true)}}}
+  }if(r.errors||r.skipped)add(decision,'p',r.errors+' errors; '+r.skipped+' skipped entries','small');
  }
  updateSelection();
+}
+function drawTree(parent,n,alloc,depth=0){
+ const branch=add(parent,'details',undefined,'tree-node');if(depth===0)branch.open=true;
+ add(branch,'summary',n.path+' — '+fmt(n.bytes)+' · '+n.files.toLocaleString()+' files');
+ if(alloc)add(branch,'p','Allocated measured: '+fmt(n.allocated_bytes)+' · '+n.allocation_unknown+' unmeasured · '+n.duplicate_links+' repeated hard-link paths','small');
+ add(branch,'p','Direct files: '+fmt(n.direct_bytes)+' · Hidden: '+fmt(n.hidden_bytes)+' · Large (≥100 MiB): '+n.large_files+' · Excluded: '+n.excluded+' · Errors: '+n.errors,'small');
+ if(depth>0){const drill=add(branch,'button','Set as selected-folder inspection','small');drill.onclick=()=>{$('custom-paths').value=n.path;message('Folder selected for a new read-only inspection. Click Scan safe caches or Deep local-drive audit.');}}
+ for(const child of n.children||[])drawTree(branch,child,alloc,depth+1);
+ if(n.children_count>(n.children||[]).length)add(branch,'p',(n.children_count-(n.children||[]).length)+' additional child folders included in totals, not displayed here.','small');
+}
+function drawHierarchy(target,items){
+ clear(target);
+ for(const d of items||[]){
+  const card=add($(target),'div',undefined,'drive');add(card,'strong',d.drive);
+  if(!d.tree){add(card,'p',d.status);continue}
+  add(card,'p',d.status+(d.stop_reason?' — '+d.stop_reason:'')+' · '+d.entries.toLocaleString()+' entries · '+d.elapsed_s+' s');
+  add(card,'p','Logical measured: '+fmt(d.logical_bytes)+' · Hidden: '+fmt(d.hidden_bytes)+' · Exclusions: '+d.excluded_entries+' · Errors: '+d.errors+' · Depth-limited: '+d.depth_limited,'small');
+  if(d.os_used_bytes!==null&&d.os_used_bytes!==undefined)add(card,'p','OS volume used: '+fmt(d.os_used_bytes)+' (not directly comparable to scanned logical size)','small');
+  if(d.allocation_requested)add(card,'p','Allocated measured (deduplicated observed hard links): '+fmt(d.allocated_bytes)+' · '+d.allocation_unknown+' unavailable. Not total disk allocation or freeable space.','small');
+  const types=(d.largest_types||[]).map(x=>x.name+': '+fmt(x.bytes)).join(' · ');if(types)add(card,'p',types,'small');
+  drawTree(card,d.tree,d.allocation_requested);
+  if(d.largest_folders?.length){const top=add(card,'details');add(top,'summary','Largest folders at any scanned depth (up to 50)');add(top,'p','Parent and child sizes overlap; do not add them.','small');for(const f of d.largest_folders){const row=add(top,'div',undefined,'tree-node');add(row,'p',f.path+' — '+fmt(f.bytes)+' · '+f.files.toLocaleString()+' files','small');const b=add(row,'button','Set as selected inspection','small');b.onclick=()=>{$('custom-paths').value=f.path;message('Selected for a read-only inspection. Run a scan.')}}}
+
+ }
+ if(!items?.length)add($(target),'p',target==='hierarchy'?'No deep results yet.':'No selected inspection.');
+}
+function drawManaged(){
+ clear('managed-areas');for(const a of state.managed_areas||[])add($('managed-areas'),'p',a.label+' ('+a.path+') — '+(a.bytes===null?'Unavailable':fmt(a.bytes))+' · '+a.status+' · '+a.errors+' errors · '+a.skipped+' excluded','small');
+ if(!state.managed_areas?.length)add($('managed-areas'),'p','No Windows-managed area measurements yet.');
 }
 function render(){
  $('status-pill').textContent=state.phase;$('gate').textContent=state.cleanup_enabled?'Cleanup gate: Windows fixture QA passed.':'Cleanup gate: locked. Run RUN_TESTS.cmd on Windows, then restart. Audit remains available.';message(state.message||'Ready',state.phase==='error');
@@ -54,16 +87,17 @@ function render(){
  if(state.scan_id!==lastScan){selected.clear();lastScan=state.scan_id}
  if(state.phase!=='ready')selected.clear();
  clear('drives');
- for(const d of state.drives||[]){const box=add($('drives'),'div',undefined,'drive');add(box,'span',d.drive);add(box,'strong',fmt(d.free)+' free');add(box,'span',fmt(d.total)+' total','meta');const bar=add(box,'div',undefined,'bar'+(d.free/d.total<.1?' low':''));const span=add(bar,'span');span.style.width=(d.total?Math.min(100,Math.max(0,d.used/d.total*100)):0)+'%'}
- if(!state.drives?.length)add($('drives'),'p','No fixed-drive data available.');
+ for(const d of state.drives||[]){const box=add($('drives'),'div',undefined,'drive');add(box,'span',d.drive+(d.drive_type?' · '+d.drive_type:''));add(box,'strong',fmt(d.free)+' free');add(box,'span',fmt(d.total)+' total','meta');const bar=add(box,'div',undefined,'bar'+(d.free/d.total<.1?' low':''));const span=add(bar,'span');span.style.width=(d.total?Math.min(100,Math.max(0,d.used/d.total*100)):0)+'%'}
+ if(!state.drives?.length)add($('drives'),'p','No local-drive data available.');
  const m=state.metrics||{};$('metrics').textContent=m.ram_total?'RAM free: '+fmt(m.ram_free)+' / '+fmt(m.ram_total)+' · Pagefile allocated: '+fmt(m.pagefile_allocated)+' · Used: '+fmt(m.pagefile_used):m.status||'';
  drawRows();
+ const h=JSON.stringify(state.hierarchy||[]),c=JSON.stringify(state.custom_hierarchy||[]),mkey=JSON.stringify(state.managed_areas||[]);
+ if(h!==lastHierarchy){lastHierarchy=h;drawHierarchy('hierarchy',state.hierarchy)}
+ if(c!==lastCustom){lastCustom=c;drawHierarchy('custom-hierarchy',state.custom_hierarchy)}
+ if(mkey!==lastManaged){lastManaged=mkey;drawManaged()}
+ $('deep-coverage').textContent=state.deep_status==='running'?'Deep audit in progress; completed drives appear below.':state.deep_status?'Deep audit '+state.deep_status+'. Complete means within allowed scope only; see exclusions and errors for each drive.':'';
  const completeEvent=state.scan_id&&['ready','cleaned','cancelled'].includes(state.phase)?state.scan_id+':'+state.phase:'';
  if(completeEvent&&completeEvent!==lastHistoryEvent){lastHistoryEvent=completeEvent;history()}
- clear('discovery');
- for(const r of state.discovery||[]){const tr=add($('discovery'),'tr');const cell=td(tr,r.path,'path');openRow(r,cell);td(tr,fmt(r.bytes),'num');td(tr,r.files.toLocaleString());td(tr,r.status+'; '+r.skipped+' skipped; '+r.errors+' errors')}
- if(!state.discovery?.length)td(add($('discovery'),'tr'),'No discovery results.').colSpan=4;
- const dis=state.discovery_status;$('discovery-note').textContent=dis?'Coverage: '+(dis.partial?'Partial/budget limited':'Completed within scope')+'; '+dis.skipped_roots+' skipped root entries.':'';
  clear('results');
  if(state.cleanup){const c=state.cleanup;for(const r of c.rows){add($('results'),'strong',r.label);add($('results'),'p',r.deleted+' confirmed removed · '+fmt(r.logical_bytes)+' logical · '+r.changed+' changed · '+r.blocked+' blocked · '+r.locked_or_denied+' locked/denied · '+r.not_confirmed+' not confirmed · '+r.cancelled+' cancelled')}
  for(const a of c.after||[]){const b=(c.before||[]).find(d=>d.drive===a.drive);if(b)add($('results'),'p',a.drive+' actual net free-space change: '+(a.free-b.free>=0?'+':'−')+fmt(Math.abs(a.free-b.free))+' (includes other system activity)')}
@@ -71,7 +105,7 @@ function render(){
  if(state.log_warning)add($('results'),'p',state.log_warning,'error');
 }
 async function poll(){if(ended||polling)return;polling=true;try{state=await api('state');const serial=JSON.stringify(state);if(serial!==lastRendered){lastRendered=serial;render()}}catch(e){message(e.message,true)}finally{polling=false}}
-async function runScan(deep){try{if(deep&&!confirm('Deep discovery scans metadata of non-protected top-level folders on fixed local drives. It excludes personal and system trees, is bounded, and cannot delete anything. Continue?'))return;selected.clear();const custom_paths=$('custom-paths').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);if(custom_paths.length&&!confirm('Inspect only the selected folder metadata? These folders cannot be cleaned automatically.'))return;await api('scan',{deep,exclusions:$('exclusions').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),custom_paths});await poll()}catch(e){message(e.message,true)}}
+async function runScan(deep){try{if(deep&&!confirm('Deep audit recursively measures allowed local-drive folders, including ordinary hidden entries. Private/system stores and reparse/cloud entries remain excluded. It can take minutes and cannot delete anything. Continue?'))return;selected.clear();const custom_paths=$('custom-paths').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);if(custom_paths.length&&!confirm('Inspect only the selected folder metadata? These folders cannot be cleaned automatically.'))return;await api('scan',{deep,exclusions:$('exclusions').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),custom_paths,deep_budget:$('deep-budget').value||'standard',include_removable:$('include-removable').checked,allocation:$('allocation').checked});await poll()}catch(e){message(e.message,true)}}
 $('scan').onclick=()=>runScan(false);$('deep').onclick=()=>runScan(true);
 $('cancel').onclick=async()=>{try{await api('cancel')}catch(e){message(e.message,true)}};
 $('settings').onclick=async()=>{try{await api('settings')}catch(e){message(e.message,true)}};
@@ -82,7 +116,8 @@ $('abort').onclick=()=>{$('confirm').close();plan=null};
 $('confirm').addEventListener('cancel',()=>{plan=null});
 $('execute').onclick=async()=>{if(!plan)return;$('execute').disabled=true;try{await api('cleanup',{token:plan.token,phrase:$('phrase').value});plan=null;$('confirm').close();await poll()}catch(e){$('confirm').close();plan=null;message(e.message,true)}};
 $('report').onclick=()=>{const data=JSON.stringify(state,null,2);const url=URL.createObjectURL(new Blob([data],{type:'application/json'}));const a=node('a');a.href=url;a.download='StorageSentry-report-'+new Date().toISOString().slice(0,10)+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};
-async function history(){try{const d=await api('history');clear('history');for(const h of d.history){const tr=add($('history'),'tr');td(tr,h.time||'');td(tr,h.event||'');td(tr,h.drives.map(x=>x.drive+' '+fmt(x.free)).join(' · '));td(tr,fmt(h.cache_bytes))}if(!d.history.length)td(add($('history'),'tr'),'No local history yet.').colSpan=4}catch(e){message(e.message,true)}}
+async function history(){try{const d=await api('history');clear('history');for(const h of d.history){const tr=add($('history'),'tr');td(tr,h.time||'');td(tr,h.event||'');td(tr,h.drives.map(x=>x.drive+' '+fmt(x.free)).join(' · '));td(tr,fmt(h.cache_bytes))}if(!d.history.length)td(add($('history'),'tr'),'No local history yet.').colSpan=4;clear('growth');
+ const g=d.growth;if(!g){add($('growth'),'p','Two audit snapshots are needed.')}else{add($('growth'),'p',g.from+' → '+g.to,'small');const delta=n=>(n>0?'+':n<0?'−':'')+fmt(Math.abs(n));for(const v of g.drives)add($('growth'),'p',v.drive+' net used change: '+delta(v.used_delta));for(const v of g.caches)add($('growth'),'p',v.label+': '+delta(v.delta),'small');if(!g.caches.length)add($('growth'),'p','No comparable cache-size change detected.','small')}}catch(e){message(e.message,true)}}
 $('history-refresh').onclick=history;
 $('exit').onclick=async()=>{try{await api('exit');ended=true;message('Local server stopped. You can close this browser tab.');for(const b of document.querySelectorAll('button'))b.disabled=true}catch(e){message(e.message,true)}};
 if(!token){message('Session token missing. Open the URL displayed by START.cmd.',true);for(const b of document.querySelectorAll('button'))b.disabled=true}else{poll();history();setInterval(poll,1100)}
