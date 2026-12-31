@@ -1,0 +1,478 @@
+"""StorageSentry: bounded metadata-only audit and snapshot-gated cleanup."""
+from __future__ import annotations
+import os, stat, time, secrets, shutil, json, threading, subprocess, datetime
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+REPARSE = 0x400
+HIDDEN_SYSTEM = 0x2 | 0x4
+MAX_FILES = 250_000
+MAX_DEPTH = 64
+MAX_DISCOVERY_SECONDS = 180
+PLAN_TTL = 300
+DENY_NAMES = {
+    'my cv & gd', 'desktop', 'documents', 'downloads', 'pictures', 'videos',
+    'music', 'onedrive', 'dropbox', 'icloud drive', 'appdata', 'users',
+    'windows', 'program files', 'program files (x86)', 'programdata',
+    'system volume information', '$recycle.bin', 'recovery', 'boot',
+    '.ssh', '.gnupg', '.git', '.aws', '.azure', '.kube', '.docker',
+    'credentials', 'secrets', 'passwords', 'vault', 'user data', 'backup', 'backups'
+}
+# Even a cache subdirectory may contain links or confidential-looking artifacts.
+# Do not traverse these tokens inside any scanned root.
+INNER_DENY = DENY_NAMES | {'login data', 'cookies', 'web data', 'local storage',
+                          'indexeddb', 'session storage', 'service worker'}
+SKIP_SUFFIXES = {'.pem', '.key', '.pfx', '.p12', '.kdbx', '.env', '.vhd', '.vhdx', '.iso'}
+
+def norm(p): return os.path.normcase(os.path.abspath(os.fspath(p)))
+def within(p, root):
+    try: return os.path.commonpath([norm(p), norm(root)]) == norm(root)
+    except (ValueError, OSError): return False
+
+def path_chain_safe(p):
+    """No symlinks / junctions / reparse points in any existing ancestor."""
+    try:
+        for part in reversed((Path(p), *Path(p).parents)):
+            s = part.lstat()
+            if stat.S_ISLNK(s.st_mode) or getattr(s, 'st_file_attributes', 0) & REPARSE:
+                return False
+        return True
+    except OSError: return False
+
+def protected(p):
+    # Explicit user safeguard, independent of profile location or case.
+    return any(part.rstrip(' .').casefold() == 'my cv & gd' for part in Path(p).parts)
+
+def is_regular(s): return stat.S_ISREG(s.st_mode) and not (getattr(s,'st_file_attributes',0)&REPARSE)
+
+def blocked_name(name, deep=False):
+    n=name.casefold()
+    if n in INNER_DENY or n.startswith(('onedrive - ', '.env', 'password', 'credential', 'secret', 'token-')):
+        return True
+    return Path(n).suffix in SKIP_SUFFIXES if not deep else False
+
+@dataclass(frozen=True)
+class Rule:
+    id: str
+    label: str
+    path: Path
+    mode: str # auto, manual, info
+    note: str
+    min_age_days: float = 1
+    extensions: tuple[str,...] = ()
+    action: str = ''
+
+@dataclass(frozen=True)
+class FileRecord:
+    path: Path
+    dev: int
+    ino: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    nlink: int
+    @classmethod
+    def from_stat(cls,p,s):
+        return cls(p,s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns,s.st_nlink)
+    def matches(self,s):
+        return (is_regular(s) and s.st_dev==self.dev and s.st_ino==self.ino
+                and s.st_size==self.size and s.st_mtime_ns==self.mtime_ns
+                and s.st_ctime_ns==self.ctime_ns and s.st_nlink==self.nlink==1
+                and self.ino != 0)
+
+def windows_rules():
+    """Only known, exact cache subtrees. Ignore environment redirects outside profile."""
+    profile=Path(os.environ['USERPROFILE'])
+    local=profile/'AppData'/'Local'
+    roam=profile/'AppData'/'Roaming'
+    win=Path(os.environ.get('SystemRoot',r'C:\Windows'))
+    rules=[
+        Rule('npm','npm package cache',local/'npm-cache'/'_cacache','manual','Use npm’s supported command; do not manually remove opaque cache entries.',action='npm cache clean --force'),
+        Rule('npx','npm executable cache',local/'npm-cache'/'_npx','info','May contain active npx tools. Retain unless you independently verify no tools need it.'),
+        Rule('pip','Python pip package cache',local/'pip'/'Cache','manual','Official purge command removes cached packages, not installed packages.',action='py -m pip cache purge'),
+        Rule('uv','Python uv package cache',local/'uv'/'cache','manual','Use supported prune command; uv may recreate cached environments. No direct deletion.',action='uv cache prune'),
+        Rule('electron','Electron downloaded archives',local/'electron'/'Cache','auto','Only ZIP/7z archives older than 24 hours, single-link and unchanged. Close installers/builds first.',1,('.zip','.7z')),
+        Rule('vscode-vsix','VS Code extension installer archives',roam/'Code'/'CachedExtensionVSIXs','auto','Only .vsix archives older than 24 hours. Close VS Code; offline reinstall may require a download.',1,('.vsix',)),
+        Rule('vscode-cache','VS Code web cache',roam/'Code'/'Cache','info','Read-only; retain while VS Code is running.'),
+        Rule('vscode-data','VS Code compiled cache',roam/'Code'/'CachedData','info','Read-only; retain while VS Code is running.'),
+        Rule('user-temp','User temp (old .tmp/.temp only)',local/'Temp','auto','Only .tmp/.temp files older than 7 days; no folders, files in use, links or other extensions.',7,('.tmp','.temp')),
+        Rule('windows-temp','Windows temporary files',win/'Temp','manual','Use Windows Storage > Temporary files; do not manually touch protected Windows folders.',action='Windows Storage settings'),
+        Rule('update','Windows Update downloads',win/'SoftwareDistribution'/'Download','manual','Managed by Windows; use built-in Storage settings, not manual deletion.',action='Windows Storage settings'),
+        Rule('shader','DirectX shader cache',local/'D3DSCache','manual','Use Windows Temporary files > DirectX Shader Cache.',action='Windows Storage settings'),
+        Rule('yarn','Yarn download cache',local/'Yarn'/'Cache','manual','Confirm the package manager version and cache location before cleanup.',action='yarn cache clean'),
+        Rule('pnpm','pnpm store',local/'pnpm'/'store','manual','Use the package manager; prune can require future redownloads.',action='pnpm store prune'),
+        Rule('playwright','Playwright browser binaries',local/'ms-playwright','info','Can be required by active automation. Not eligible for deletion.'),
+        Rule('puppeteer','Puppeteer browser binaries',profile/'.cache'/'puppeteer','info','Can be required by active automation. Not eligible for deletion.'),
+        Rule('gradle','Gradle dependency cache',profile/'.gradle'/'caches','info','May support offline builds; not eligible for direct cleanup.'),
+        Rule('nuget','NuGet HTTP cache',local/'NuGet'/'v3-cache','info','Read-only; package-manager-specific management recommended.'),
+    ]
+    for browser,base in [('Chrome',local/'Google'/'Chrome'/'User Data'),('Edge',local/'Microsoft'/'Edge'/'User Data')]:
+        profiles=[]
+        if path_chain_safe(base):
+            try:
+                with os.scandir(base) as entries:
+                    for ent in entries:
+                        # Name-only profile identification; never inspect cookies/history/settings.
+                        if ent.name=='Default' or (ent.name.startswith('Profile ') and ent.name[8:].isdigit()):
+                            if ent.is_dir(follow_symlinks=False) and path_chain_safe(Path(ent.path)):
+                                profiles.append(ent.name)
+            except OSError: pass
+        for profile_name in sorted(profiles)[:30]:
+            for cache in ('Cache','Code Cache','GPUCache'):
+                rid=browser.lower()+'-'+profile_name.replace(' ','-').lower()+'-'+cache.replace(' ','-').lower()
+                rules.append(Rule(rid,f'{browser} {profile_name}: {cache}',base/profile_name/cache,'manual',
+                       'Browser controls: select Cached images and files only; leave cookies and passwords unchecked.',
+                       action='chrome://settings/clearBrowserData' if browser=='Chrome' else 'edge://settings/clearBrowserData'))
+    return rules
+
+def scan_rule(rule, cancel, deadline, *, max_files=MAX_FILES, max_depth=MAX_DEPTH, discovery=False, exclusions=()):
+    """Return aggregate metadata plus in-memory manifest. No file contents read."""
+    root=rule.path
+    row={'id':rule.id,'label':rule.label,'path':str(root),'mode':rule.mode,'note':rule.note,
+         'action':rule.action,'bytes':0,'files':0,'eligible_bytes':0,'eligible_files':0,
+         'skipped':0,'errors':0,'status':'complete'}
+    manifest=[]
+    if protected(root) or any(within(root,x) for x in exclusions):
+        row.update(status='protected', mode='info')
+        return row,manifest
+    try: root_stat=root.lstat()
+    except FileNotFoundError:
+        row['status']='not present'; return row,manifest
+    except OSError:
+        row.update(status='protected or inaccessible',mode='info'); return row,manifest
+    if not path_chain_safe(root) or not stat.S_ISDIR(root_stat.st_mode) or (os.name=='nt' and protected(os.path.realpath(root))):
+        row.update(status='protected or inaccessible',mode='info'); return row,manifest
+    cutoff=time.time_ns()-int(rule.min_age_days*86400*1e9)
+    stack=[(root,0)]
+    visited=0
+    # Limit both directory entries and runtime. No recursion through reparse points.
+    while stack:
+        if cancel.is_set() or time.monotonic()>deadline or visited>=max_files:
+            row['status']='partial'; break
+        folder,depth=stack.pop()
+        if depth>max_depth or not path_chain_safe(folder):
+            row['skipped']+=1; row['status']='partial'; continue
+        try:
+            with os.scandir(folder) as it:
+                for ent in it:
+                    visited+=1
+                    if cancel.is_set() or time.monotonic()>deadline or visited>=max_files:
+                        row['status']='partial'; break
+                    if blocked_name(ent.name,discovery):
+                        row['skipped']+=1; continue
+                    try:
+                        s=ent.stat(follow_symlinks=False)
+                        attrs=getattr(s,'st_file_attributes',0)
+                        if stat.S_ISLNK(s.st_mode) or attrs&REPARSE or (discovery and attrs&HIDDEN_SYSTEM):
+                            row['skipped']+=1; continue
+                        p=Path(ent.path)
+                        if protected(p) or not within(p,root) or any(within(p,x) for x in exclusions):
+                            row['skipped']+=1; continue
+                        if stat.S_ISDIR(s.st_mode):
+                            stack.append((p,depth+1)); continue
+                        if not is_regular(s):
+                            row['skipped']+=1; continue
+                        row['files']+=1; row['bytes']+=s.st_size
+                        if (rule.mode=='auto' and s.st_nlink==1 and s.st_ino!=0
+                            and s.st_mtime_ns<=cutoff and s.st_ctime_ns<=cutoff
+                            and p.suffix.casefold() in rule.extensions and not attrs&1):
+                            manifest.append(FileRecord.from_stat(p,s))
+                    except OSError: row['errors']+=1
+        except OSError: row['errors']+=1
+    if row['errors'] or row['status']!='complete':
+        row['status']='partial' if row['status']=='complete' else row['status']
+        manifest=[]  # Fail closed: a partial category is never cleanable.
+    row['eligible_files']=len(manifest)
+    row['eligible_bytes']=sum(x.size for x in manifest)
+    return row,manifest
+
+def volume_overview():
+    """Native Windows fixed-drive enumeration; no mapped network/removable drives."""
+    if os.name!='nt': return []
+    import ctypes as c
+    from ctypes import wintypes as w
+    k=c.WinDLL('kernel32',use_last_error=True)
+    k.GetLogicalDrives.restype=w.DWORD
+    k.GetDriveTypeW.argtypes=[w.LPCWSTR]; k.GetDriveTypeW.restype=w.UINT
+    k.GetVolumeNameForVolumeMountPointW.argtypes=[w.LPCWSTR,w.LPWSTR,w.DWORD]
+    drives=[]; seen=set(); mask=k.GetLogicalDrives()
+    for i in range(26):
+        if not mask&(1<<i): continue
+        root=chr(65+i)+':\\'
+        if k.GetDriveTypeW(root)!=3: continue
+        try:
+            buf=c.create_unicode_buffer(1024)
+            ok=k.GetVolumeNameForVolumeMountPointW(root,buf,len(buf))
+            # Mount aliases are deduplicated if a volume GUID is available.
+            ident=buf.value.casefold() if ok else 'letter:'+root
+            if ident in seen: continue
+            seen.add(ident)
+            v=shutil.disk_usage(root)
+            drives.append({'drive':root,'total':v.total,'free':v.free,'used':v.used})
+        except OSError: continue
+    return drives
+
+def system_metrics():
+    """CIM is a read-only metadata query, not an elevated command."""
+    if os.name!='nt': return {'status':'Windows metrics unavailable on test OS'}
+    cmd=("$ErrorActionPreference='Stop';$o=Get-CimInstance Win32_OperatingSystem;"
+         "$p=@(Get-CimInstance Win32_PageFileUsage);"
+         "[pscustomobject]@{ram_total=[int64]$o.TotalVisibleMemorySize*1024;"
+         "ram_free=[int64]$o.FreePhysicalMemory*1024;"
+         "pagefile_allocated=([int64](($p|Measure-Object AllocatedBaseSize -Sum).Sum))*1048576;"
+         "pagefile_used=([int64](($p|Measure-Object CurrentUsage -Sum).Sum))*1048576}|ConvertTo-Json -Compress")
+    try:
+        p=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',cmd],
+            capture_output=True,text=True,timeout=15,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        data=json.loads(p.stdout)
+        if p.returncode or not isinstance(data,dict): raise ValueError()
+        return data
+    except (OSError,subprocess.SubprocessError,ValueError): return {'status':'CIM metrics unavailable; no elevation attempted'}
+
+
+def custom_allowed(p,volumes,profile):
+    # Explicit subfolders only; never whole volume, whole profile, browser data, or protected names.
+    if not p.is_absolute() or protected(p) or '..' in p.parts or (os.name=='nt' and protected(os.path.realpath(p))):
+        return False
+    drive=next((Path(v['drive']) for v in volumes if within(p,v['drive'])),None)
+    if drive is None or norm(p)==norm(drive): return False
+    try:
+        if within(p,profile):
+            rel=p.relative_to(profile)
+            names=[x.casefold() for x in rel.parts]
+            if not names: return False
+            # A deliberately chosen child of Desktop/Documents/Downloads is allowed, never the parent.
+            if names[0] in {'desktop','documents','downloads'}:
+                if len(names)<2: return False
+                names=names[1:]
+            return not any(blocked_name(n,True) or n.startswith('.') for n in names)
+        rel=p.relative_to(drive)
+        return not any(blocked_name(n,True) or n.startswith(('.','$')) for n in rel.parts)
+    except (ValueError,OSError): return False
+
+def discover(volumes,cancel,progress,exclusions=(),custom_paths=(),include_roots=True):
+    """Read-only aggregate top-level folders of fixed drives; protected trees skipped."""
+    deadline=time.monotonic()+MAX_DISCOVERY_SECONDS
+    rows=[]; skipped=0
+    for vol in (volumes if include_roots else []):
+        root=Path(vol['drive'])
+        if cancel.is_set() or time.monotonic()>deadline: break
+        try:
+            with os.scandir(root) as entries:
+                for ent in entries:
+                    if cancel.is_set() or time.monotonic()>deadline: break
+                    if blocked_name(ent.name,True) or ent.name.startswith(('$','.')):
+                        skipped+=1; continue
+                    try:
+                        s=ent.stat(follow_symlinks=False)
+                        if not stat.S_ISDIR(s.st_mode) or getattr(s,'st_file_attributes',0)&(REPARSE|HIDDEN_SYSTEM):
+                            skipped+=1; continue
+                        p=Path(ent.path)
+                        if protected(p) or not path_chain_safe(p) or any(within(p,x) for x in exclusions): skipped+=1; continue
+                        progress('Read-only discovery: '+str(p))
+                        rule=Rule('discovery-'+str(len(rows)),ent.name,p,'info','Metadata-only; no automatic cleanup for discovery.')
+                        row,_=scan_rule(rule,cancel,deadline,max_files=100_000,discovery=True,exclusions=exclusions)
+                        rows.append(row)
+                    except OSError: skipped+=1
+        except OSError: skipped+=1
+    # Explicit paths are read-only and never become cleanup rules.
+    profile=Path(os.environ.get('USERPROFILE',str(Path.home())))
+    for p in custom_paths:
+        row_id='custom-'+str(len(rows))
+        if cancel.is_set() or time.monotonic()>deadline: break
+        rule=Rule(row_id,'Selected folder',p,'info','Explicit metadata-only inspection; never eligible for automatic deletion.')
+        if not custom_allowed(p,volumes,profile) or any(within(p,x) for x in exclusions):
+            rows.append({'id':row_id,'label':'Selected folder (blocked)','path':str(p),'mode':'info','status':'protected',
+                         'note':'Path excluded by privacy policy','action':'','bytes':0,'files':0,'eligible_files':0,'eligible_bytes':0,'errors':0,'skipped':0})
+            continue
+        progress('Read-only selected folder')
+        row,_=scan_rule(rule,cancel,deadline,max_files=100_000,discovery=True,exclusions=exclusions)
+        rows.append(row)
+    rows.sort(key=lambda r:r['bytes'],reverse=True)
+    return rows, {'skipped_roots':skipped,'partial':cancel.is_set() or time.monotonic()>deadline or any(r['status']=='partial' for r in rows)}
+
+def safe_unlink_test(record, root):
+    """Test-platform only; production Windows must use the handle-based method below."""
+    if not within(record.path,root) or protected(record.path) or not path_chain_safe(record.path):
+        return 'blocked'
+    try:
+        if not record.matches(record.path.lstat()): return 'changed'
+        os.unlink(record.path)
+        return 'deleted'
+    except FileNotFoundError: return 'changed'
+    except OSError: return 'locked_or_denied'
+
+def windows_unlink(record,root):
+    """Fail-closed Win32 deletion: exclusive handle, canonical path and file ID validation."""
+    if os.name!='nt': return 'blocked'
+    if not within(record.path,root) or protected(record.path) or not path_chain_safe(record.path):
+        return 'blocked'
+    try:
+        if not record.matches(record.path.lstat()): return 'changed'
+    except OSError: return 'changed'
+    import ctypes as c
+    from ctypes import wintypes as w
+    k=c.WinDLL('kernel32',use_last_error=True)
+    class Info(c.Structure):
+        _fields_=[('attr',w.DWORD),('created',w.FILETIME),('accessed',w.FILETIME),('written',w.FILETIME),
+                  ('serial',w.DWORD),('size_hi',w.DWORD),('size_lo',w.DWORD),
+                  ('links',w.DWORD),('index_hi',w.DWORD),('index_lo',w.DWORD)]
+    class Disposition(c.Structure): _fields_=[('delete',w.BOOL)]
+    k.CreateFileW.argtypes=[w.LPCWSTR,w.DWORD,w.DWORD,c.c_void_p,w.DWORD,w.DWORD,w.HANDLE]
+    k.CreateFileW.restype=w.HANDLE
+    k.GetFileInformationByHandle.argtypes=[w.HANDLE,c.POINTER(Info)]
+    k.GetFinalPathNameByHandleW.argtypes=[w.HANDLE,w.LPWSTR,w.DWORD,w.DWORD]
+    k.GetFinalPathNameByHandleW.restype=w.DWORD
+    k.SetFileInformationByHandle.argtypes=[w.HANDLE,c.c_int,c.c_void_p,w.DWORD]
+    k.CloseHandle.argtypes=[w.HANDLE]
+    # Exclusive sharing prevents concurrent ordinary handles. Never force-close other apps.
+    h=k.CreateFileW(str(record.path),0x10000|0x80,0,None,3,0x00200000,None)
+    if h in (None,c.c_void_p(-1).value): return 'locked_or_denied'
+    result='blocked'
+    try:
+        info=Info(); buf=c.create_unicode_buffer(32768)
+        if not k.GetFileInformationByHandle(h,c.byref(info)): return 'locked_or_denied'
+        n=k.GetFinalPathNameByHandleW(h,buf,len(buf),0)
+        if not n or n>=len(buf): return 'blocked'
+        final=buf.value
+        if final.startswith('\\\\?\\UNC\\'): return 'blocked'
+        if final.startswith('\\\\?\\'): final=final[4:]
+        if norm(final)!=norm(record.path) or not within(final,root) or protected(final): return 'blocked'
+        if info.attr&(REPARSE|0x10|1) or info.links!=1: return 'blocked'
+        ino=(info.index_hi<<32)|info.index_lo
+        size=(info.size_hi<<32)|info.size_lo
+        stamp=((info.written.dwHighDateTime<<32)|info.written.dwLowDateTime)*100-11644473600000000000
+        if ino!=record.ino or size!=record.size or abs(stamp-record.mtime_ns)>100:
+            return 'changed'
+        # Revalidate lexical ancestry after acquiring handle; only this exact handle is marked.
+        if not path_chain_safe(record.path.parent): return 'blocked'
+        disposition=Disposition(True)
+        if k.SetFileInformationByHandle(h,4,c.byref(disposition),c.sizeof(disposition)):
+            result='deleted'
+        else: result='locked_or_denied'
+    finally: k.CloseHandle(h)
+    # Delete-on-close may be delayed; do not claim success if the path is still present.
+    if result=='deleted' and record.path.exists(): return 'not_confirmed'
+    return result
+
+class Auditor:
+    def __init__(self,rules_factory=windows_rules,volumes=volume_overview,metrics=system_metrics,
+                 unlink=windows_unlink,log_dir=None,cleanup_enabled=True):
+        self.rules_factory=rules_factory; self.volumes_fn=volumes; self.metrics_fn=metrics; self.unlink=unlink
+        self.log_dir=Path(log_dir) if log_dir else None
+        self.cleanup_enabled=bool(cleanup_enabled)
+        self.lock=threading.RLock(); self.cancel=threading.Event(); self.state={'phase':'idle','message':'Ready','rows':[],'drives':[],'discovery':[],'cleanup_enabled':self.cleanup_enabled}
+        self.manifests={}; self.rules={}; self.plan=None; self.scan_id=None
+    def status(self):
+        with self.lock: return json.loads(json.dumps(self.state))
+    def _progress(self,msg):
+        with self.lock: self.state['message']=msg
+    def _log(self,kind,payload):
+        if not self.log_dir: return
+        try:
+            parent=next((p for p in (self.log_dir,*self.log_dir.parents) if p.exists()),None)
+            if parent is None or not path_chain_safe(parent): raise OSError()
+            self.log_dir.mkdir(parents=True,exist_ok=True)
+            if not path_chain_safe(self.log_dir): raise OSError()
+            path=self.log_dir/(datetime.date.today().isoformat()+'.jsonl')
+            if path.exists() and (not path_chain_safe(path) or path.stat().st_size>5_000_000): raise OSError()
+            with path.open('a',encoding='utf-8') as f:
+                f.write(json.dumps({'time':datetime.datetime.now().astimezone().isoformat(),'event':kind,**payload},ensure_ascii=False)+'\n')
+        except OSError:
+            with self.lock: self.state['log_warning']='Local log unavailable; session results still visible.'
+    def _record(self,kind):
+        s=self.status()
+        # No individual filenames. Exact candidate folders stay local in UI and report.
+        self._log(kind,{k:s.get(k) for k in ('scan_id','drives','metrics','rows','discovery','discovery_status','cleanup')})
+    def start_scan(self,deep=False,exclusions=(),custom_paths=()):
+        with self.lock:
+            if self.state['phase'] in ('scanning','cleaning'): raise ValueError('Another job is running.')
+            self.cancel.clear(); self.scan_id=secrets.token_hex(16); self.plan=None
+            self.manifests={}; self.rules={}
+            self.state={'phase':'scanning','message':'Preparing metadata audit','scan_id':self.scan_id,
+                        'rows':[],'drives':[],'discovery':[],'cleanup_enabled':self.cleanup_enabled}
+            threading.Thread(target=self._scan,args=(deep,exclusions,custom_paths),daemon=True).start()
+    def _scan(self,deep,exclusions,custom_paths):
+        try:
+            drives=self.volumes_fn()
+            with self.lock: self.state['drives']=drives
+            self._progress('Reading Windows memory diagnostics')
+            metrics=self.metrics_fn()
+            with self.lock: self.state['metrics']=metrics
+            for rule in self.rules_factory():
+                if self.cancel.is_set(): break
+                if os.name=='nt' and self.unlink is windows_unlink and not any(within(rule.path,d['drive']) for d in drives):
+                    continue
+                self._progress('Checking '+rule.label)
+                row,mf=scan_rule(rule,self.cancel,time.monotonic()+60,exclusions=exclusions)
+                with self.lock:
+                    self.rules[rule.id]=rule; self.manifests[rule.id]=mf
+                    self.state['rows'].append(row)
+            if (deep or custom_paths) and not self.cancel.is_set():
+                rows,summary=discover(drives,self.cancel,self._progress,exclusions,custom_paths,include_roots=deep)
+                with self.lock: self.state.update(discovery=rows,discovery_status=summary)
+            with self.lock:
+                self.state['drives']=self.volumes_fn()
+                phase='cancelled' if self.cancel.is_set() else 'ready'
+                if phase=='cancelled': self.manifests={}
+                self.state.update(phase=phase,message='Read-only audit finished' if phase=='ready' else 'Scan cancelled; rescan before cleanup')
+                self._record('audit')
+        except Exception:
+            with self.lock:
+                self.manifests={};self.state.update(phase='error',message='Audit interrupted; no cleanup is permitted.')
+    def create_plan(self,scan_id,ids):
+        with self.lock:
+            if not self.cleanup_enabled: raise ValueError('Cleanup is locked until Windows fixture tests pass. Run RUN_TESTS.cmd.')
+            if self.state['phase']!='ready' or scan_id!=self.scan_id: raise ValueError('Rescan before planning.')
+            if not isinstance(ids,list) or not ids or len(ids)>200 or not all(isinstance(i,str) for i in ids) or len(set(ids))!=len(ids):
+                raise ValueError('Select one or more distinct eligible rows.')
+            if any(i not in self.rules or self.rules[i].mode!='auto' or not self.manifests.get(i) for i in ids):
+                raise ValueError('Selection contains a non-eligible row.')
+            if len({norm(self.rules[i].path) for i in ids})!=len(ids): raise ValueError('Duplicate paths.')
+            roots=[self.rules[i].path for i in ids]
+            for i,r in enumerate(roots):
+                if any(i!=j and within(r,s) for j,s in enumerate(roots)): raise ValueError('Overlapping roots.')
+            rows=[{'id':i,'label':self.rules[i].label,'path':str(self.rules[i].path),'files':len(self.manifests[i]),
+                   'bytes':sum(f.size for f in self.manifests[i])} for i in ids]
+            self.plan={'token':secrets.token_urlsafe(32),'ids':tuple(ids),'expires':time.monotonic()+PLAN_TTL,'scan_id':scan_id}
+            return {'token':self.plan['token'],'rows':rows,'expires_seconds':PLAN_TTL}
+    def start_cleanup(self,token,phrase):
+        with self.lock:
+            if not self.cleanup_enabled: raise ValueError('Cleanup is locked until Windows fixture tests pass.')
+            if self.state['phase']!='ready' or not self.plan or not isinstance(token,str) or phrase!='CLEAN SELECTED':
+                raise ValueError('A valid preview and exact confirmation are required.')
+            if not secrets.compare_digest(token,self.plan['token']) or self.plan['expires']<time.monotonic():
+                raise ValueError('Preview is invalid or expired; preview again.')
+            ids=self.plan['ids']; self.plan=None; self.cancel.clear()
+            self.state.update(phase='cleaning',message='Validating selected snapshot; no unselected rows will be touched')
+            threading.Thread(target=self._cleanup,args=(ids,),daemon=True).start()
+    def _cleanup(self,ids):
+        totals=[]; before=self.volumes_fn()
+        try:
+            for i in ids:
+                rule=self.rules[i]; records=self.manifests[i]
+                root=rule.path
+                stats={'id':i,'label':rule.label,'path':str(root),'deleted':0,'logical_bytes':0,
+                       'changed':0,'blocked':0,'locked_or_denied':0,'not_confirmed':0,'cancelled':0}
+                for pos,rec in enumerate(records):
+                    if self.cancel.is_set():
+                        stats['cancelled']+=len(records)-pos; break
+                    if pos%100==0: self._progress(f'Cleaning {rule.label}: {pos}/{len(records)}')
+                    # The immutable scan snapshot, rule constraints and current filesystem all must match.
+                    if rule.mode!='auto' or not within(rec.path,root) or protected(rec.path) or rec.path.suffix.casefold() not in rule.extensions:
+                        outcome='blocked'
+                    else: outcome=self.unlink(rec,root)
+                    if outcome not in ('deleted','changed','blocked','locked_or_denied','not_confirmed'): outcome='blocked'
+                    stats[outcome]+=1
+                    if outcome=='deleted': stats['logical_bytes']+=rec.size
+                totals.append(stats)
+            after=self.volumes_fn()
+            with self.lock:
+                self.manifests={}; self.plan=None
+                self.state.update(phase='cleaned',message='Cleanup finished; rescan to refresh candidates',
+                     drives=after,cleanup={'rows':totals,'before':before,'after':after,'cancelled':self.cancel.is_set()})
+                self._record('cleanup')
+        except Exception:
+            with self.lock:
+                self.manifests={}; self.plan=None;self.state.update(phase='error',message='Cleanup interrupted; some selected files may already have been removed. Rescan.',cleanup={'rows':totals,'before':before,'after':self.volumes_fn()})

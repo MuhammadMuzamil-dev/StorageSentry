@@ -1,0 +1,161 @@
+"""Local-only browser UI. Start via START.cmd. No external packages or network calls."""
+from __future__ import annotations
+import os, sys, json, secrets, threading, webbrowser, hmac, time, hashlib
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from core import Auditor, path_chain_safe, protected
+
+ROOT=Path(__file__).resolve().parent
+MAX_BODY=32_768
+QA_FILES=('core.py','app.py','index.html','ui.js','style.css','test_core.py','validate_windows.py')
+
+def fingerprint():
+    h=hashlib.sha256()
+    for name in QA_FILES:
+        h.update(name.encode());h.update((ROOT/name).read_bytes())
+    return h.hexdigest()
+
+def qa_passed():
+    try:
+        p=ROOT/'windows_qa_pass.json'
+        return path_chain_safe(p) and json.loads(p.read_text(encoding='utf-8')).get('fingerprint')==fingerprint()
+    except (OSError,ValueError,AttributeError): return False
+
+class LocalServer(ThreadingHTTPServer):
+    daemon_threads=True
+    def __init__(self, engine, token, port=0):
+        super().__init__(('127.0.0.1',port),Handler)
+        self.engine=engine; self.token=token
+        self.origin=f'http://127.0.0.1:{self.server_port}'
+        self.closed=threading.Event()
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self,*args): pass # Avoid request paths and tokens in logs.
+    def _host_ok(self):
+        return self.headers.get('Host')==f'127.0.0.1:{self.server.server_port}'
+    def _send(self,status,data,ctype='application/json'):
+        if not isinstance(data,bytes): data=json.dumps(data,ensure_ascii=False).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type',ctype)
+        self.send_header('Content-Length',str(len(data)))
+        self.send_header('Cache-Control','no-store')
+        self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('Referrer-Policy','no-referrer')
+        self.send_header('Cross-Origin-Resource-Policy','same-origin')
+        self.send_header('X-Frame-Options','DENY')
+        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+        self.end_headers()
+        try: self.wfile.write(data)
+        except (BrokenPipeError,ConnectionResetError): pass
+    def do_GET(self):
+        if not self._host_ok(): return self._send(403,{'error':'Invalid host'})
+        assets={'/':('index.html','text/html; charset=utf-8'),
+                '/style.css':('style.css','text/css; charset=utf-8'),
+                '/ui.js':('ui.js','application/javascript; charset=utf-8')}
+        if self.path not in assets: return self._send(404,{'error':'Not found'})
+        name,ctype=assets[self.path]
+        return self._send(200,(ROOT/name).read_bytes(),ctype)
+    def _auth(self):
+        token=self.headers.get('X-Local-Token','')
+        return (self._host_ok() and self.headers.get('Origin')==self.server.origin
+              and hmac.compare_digest(token,self.server.token))
+    def do_POST(self):
+        if not self._auth(): return self._send(403,{'error':'Local session authentication required'})
+        if self.headers.get('Content-Type','').split(';')[0]!='application/json':
+            return self._send(415,{'error':'JSON only'})
+        try:
+            n=int(self.headers.get('Content-Length','0'))
+            if n<0 or n>MAX_BODY: return self._send(413,{'error':'Payload too large'})
+            body=json.loads(self.rfile.read(n) or b'{}')
+            if not isinstance(body,dict): raise ValueError('Invalid body')
+        except (ValueError,TypeError): return self._send(400,{'error':'Invalid JSON'})
+        e=self.server.engine
+        try:
+            if self.path=='/api/state': return self._send(200,e.status())
+            if self.path=='/api/scan':
+                if set(body)-{'deep','exclusions','custom_paths'} or not isinstance(body.get('deep',False),bool): raise ValueError('Invalid scan options')
+                exclusions=body.get('exclusions',[])
+                if not isinstance(exclusions,list) or len(exclusions)>50 or any(not isinstance(x,str) or len(x)>1024 for x in exclusions): raise ValueError('Invalid exclusions')
+                cleaned=[]
+                for x in exclusions:
+                    p=Path(x.strip())
+                    if not p.is_absolute() or '\x00' in x or not x.strip(): raise ValueError('Exclusions must be absolute folder paths.')
+                    cleaned.append(p)
+                targets=body.get('custom_paths',[])
+                if not isinstance(targets,list) or len(targets)>5 or any(not isinstance(x,str) or len(x)>1024 for x in targets): raise ValueError('Invalid selected paths')
+                selected=[]
+                for x in targets:
+                    p=Path(x.strip())
+                    if not p.is_absolute() or '\x00' in x or not x.strip(): raise ValueError('Selected paths must be absolute folders.')
+                    selected.append(p)
+                e.start_scan(body.get('deep',False),tuple(cleaned),tuple(selected));return self._send(202,{'ok':True})
+            if self.path=='/api/cancel':
+                e.cancel.set();return self._send(200,{'ok':True})
+            if self.path=='/api/plan':
+                if set(body)!={'scan_id','ids'}: raise ValueError('Unexpected plan fields')
+                return self._send(200,e.create_plan(body['scan_id'],body['ids']))
+            if self.path=='/api/cleanup':
+                if set(body)!={'token','phrase'}: raise ValueError('Unexpected cleanup fields')
+                e.start_cleanup(body['token'],body['phrase']);return self._send(202,{'ok':True})
+            if self.path=='/api/open':
+                if set(body)!={'id'} or not isinstance(body['id'],str): raise ValueError('Invalid row')
+                # No arbitrary paths from HTTP clients; open only a currently audited folder.
+                row=next((x for x in e.status().get('rows',[])+e.status().get('discovery',[]) if x['id']==body['id']),None)
+                if not row or row['status'] in ('not present','protected','protected or inaccessible'): raise ValueError('Folder unavailable')
+                p=Path(row['path'])
+                if protected(p) or not path_chain_safe(p) or not p.is_dir(): raise ValueError('Folder blocked')
+                if os.name!='nt': raise ValueError('Windows only')
+                os.startfile(str(p));return self._send(200,{'ok':True})
+            if self.path=='/api/settings':
+                if os.name!='nt': raise ValueError('Windows only')
+                os.startfile('ms-settings:storagesense');return self._send(200,{'ok':True})
+            if self.path=='/api/history':
+                history=[]
+                if e.log_dir and path_chain_safe(e.log_dir):
+                    # Local-only, bounded read of this application's own logs.
+                    for p in sorted(e.log_dir.glob('????-??-??.jsonl'),reverse=True)[:14]:
+                        if not path_chain_safe(p) or p.stat().st_size>5_100_000: continue
+                        try:
+                            for line in p.read_text(encoding='utf-8').splitlines()[-100:]:
+                                v=json.loads(line)
+                                history.append({'time':v.get('time'),'event':v.get('event'),
+                                                'drives':v.get('drives') or [],
+                                                'cache_bytes':sum(r.get('bytes',0) for r in (v.get('rows') or []))})
+                        except (OSError,ValueError,TypeError): continue
+                history.sort(key=lambda x:x.get('time') or '',reverse=True)
+                return self._send(200,{'history':history[:100]})
+            if self.path=='/api/exit':
+                if e.status()['phase'] in ('scanning','cleaning'): raise ValueError('Cancel or finish the active job first.')
+                self._send(200,{'ok':True});threading.Thread(target=self.server.shutdown,daemon=True).start();return
+            return self._send(404,{'error':'Not found'})
+        except ValueError as ex: return self._send(400,{'error':str(ex)})
+        except (OSError,RuntimeError): return self._send(500,{'error':'Operation unavailable or access denied. No escalation attempted.'})
+
+def main():
+    if os.name!='nt':
+        print('StorageSentry production mode is Windows-only. Run test_core.py for isolated tests.')
+        return 1
+    # Reject elevated execution: the cleaner never requests or needs admin privileges.
+    import ctypes
+    if ctypes.windll.shell32.IsUserAnAdmin():
+        print('For safety, restart StorageSentry as a normal user, not Administrator.')
+        return 1
+    log_dir=Path(os.environ['USERPROFILE'])/'AppData'/'Local'/'StorageSentry'/'logs'
+    engine=Auditor(log_dir=log_dir,cleanup_enabled=qa_passed())
+    token=secrets.token_urlsafe(32)
+    with LocalServer(engine,token) as server:
+        url=server.origin+'/#'+token
+        print('Native cleanup gate:', 'UNLOCKED (fixture QA passed)' if engine.cleanup_enabled else 'LOCKED — run RUN_TESTS.cmd, then restart')
+        print('StorageSentry is local-only. Leave this window open; use Exit in the UI when done.')
+        print('Open this local session URL if the browser did not open automatically:\n'+url)
+        try: webbrowser.open(url)
+        except Exception: pass
+        try: server.serve_forever(poll_interval=.3)
+        except KeyboardInterrupt:
+            engine.cancel.set()
+            # Let the current snapshot operation finish/stop before process exits.
+            while engine.status()['phase'] in ('scanning','cleaning'): time.sleep(.1)
+    print('StorageSentry closed.')
+    return 0
+
+if __name__=='__main__': sys.exit(main())

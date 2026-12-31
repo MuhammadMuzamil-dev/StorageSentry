@@ -1,0 +1,184 @@
+"""Fixture-only tests; never touches real Windows caches or personal data."""
+import unittest, tempfile, os, time, threading, json, http.client, secrets
+from pathlib import Path
+from core import (Auditor,Rule,FileRecord,scan_rule,safe_unlink_test,windows_unlink,
+                  path_chain_safe,protected,volume_overview,custom_allowed)
+from app import LocalServer
+
+class FixtureTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(prefix='StorageSentryTest-')
+        self.root=Path(self.tmp.name)
+        self.a=self.root/'cacheA';self.b=self.root/'cacheB';self.manual=self.root/'manual'
+        for d in (self.a,self.b,self.manual):d.mkdir()
+        self.af=self.a/'a.zip';self.af.write_bytes(b'abc'*100)
+        self.bf=self.b/'b.zip';self.bf.write_bytes(b'xyz'*200)
+        self.mf=self.manual/'m.zip';self.mf.write_bytes(b'keep')
+        self.private=self.root/'My CV & GD';self.private.mkdir()
+        self.priv=self.private/'private.zip';self.priv.write_bytes(b'never touch')
+        self.rules=[Rule('a','A',self.a,'auto','fixture',0,('.zip',)),
+                    Rule('b','B',self.b,'auto','fixture',0,('.zip',)),
+                    Rule('m','Manual',self.manual,'manual','fixture',0,('.zip',)),
+                    Rule('protected','Protected',self.private,'auto','fixture',0,('.zip',))]
+        def volumes():return [{'drive':'fixture','total':100000,'free':50000,'used':50000}]
+        self.e=Auditor(lambda:self.rules,volumes,lambda:{},safe_unlink_test,self.root/'logs')
+    def tearDown(self):
+        self.e.cancel.set()
+        self.wait(('ready','cancelled','cleaned','idle','error'))
+        self.tmp.cleanup()
+    def wait(self,phases=('ready',)):
+        end=time.monotonic()+10
+        while time.monotonic()<end:
+            s=self.e.status()
+            if s['phase'] in phases:return s
+            time.sleep(.02)
+        self.fail('Job did not finish')
+    def scan(self):
+        self.e.start_scan();return self.wait()
+    def test_scan_read_only_and_protected(self):
+        s=self.scan()
+        self.assertTrue(all(p.exists() for p in (self.af,self.bf,self.mf,self.priv)))
+        rows={r['id']:r for r in s['rows']}
+        self.assertEqual(rows['a']['eligible_files'],1)
+        self.assertEqual(rows['m']['eligible_files'],0)
+        self.assertEqual(rows['protected']['status'],'protected')
+        self.assertNotIn('a.zip',json.dumps(s))
+    def test_plan_no_deletion_and_exact_selection(self):
+        s=self.scan();p=self.e.create_plan(s['scan_id'],['a'])
+        self.assertTrue(self.af.exists());self.assertTrue(self.bf.exists())
+        self.e.start_cleanup(p['token'],'CLEAN SELECTED');s=self.wait(('cleaned',))
+        self.assertFalse(self.af.exists());self.assertTrue(self.bf.exists());self.assertTrue(self.mf.exists());self.assertTrue(self.priv.exists())
+        self.assertEqual(s['cleanup']['rows'][0]['deleted'],1)
+        self.assertIn('logical_bytes',s['cleanup']['rows'][0])
+        with self.assertRaises(ValueError):self.e.start_cleanup(p['token'],'CLEAN SELECTED')
+    def test_changed_and_new_file_skipped(self):
+        s=self.scan();p=self.e.create_plan(s['scan_id'],['a'])
+        self.af.write_bytes(b'changed')
+        new=self.a/'new.zip';new.write_bytes(b'new')
+        self.e.start_cleanup(p['token'],'CLEAN SELECTED');s=self.wait(('cleaned',))
+        self.assertTrue(self.af.exists());self.assertTrue(new.exists())
+        self.assertEqual(s['cleanup']['rows'][0]['changed'],1)
+    def test_tampering_and_expiry(self):
+        s=self.scan()
+        for ids in (['m'],['protected'],['../other'],['a','a'],[],['unknown'],['a','m']):
+            with self.assertRaises(ValueError):self.e.create_plan(s['scan_id'],ids)
+        with self.assertRaises(ValueError):self.e.create_plan('stale',['a'])
+        p=self.e.create_plan(s['scan_id'],['a'])
+        with self.assertRaises(ValueError):self.e.start_cleanup('bad','CLEAN SELECTED')
+        with self.assertRaises(ValueError):self.e.start_cleanup(p['token'],'yes')
+        self.e.plan['expires']=time.monotonic()-1
+        with self.assertRaises(ValueError):self.e.start_cleanup(p['token'],'CLEAN SELECTED')
+        self.assertTrue(self.af.exists())
+    def test_file_extension_restriction_and_age(self):
+        (self.a/'important.docx').write_bytes(b'keep')
+        (self.a/'secret.key').write_bytes(b'keep')
+        s=self.scan();r=next(x for x in s['rows'] if x['id']=='a')
+        self.assertEqual(r['eligible_files'],1)
+        older=Rule('age','Age',self.a,'auto','fixture',30,('.zip',))
+        row,manifest=scan_rule(older,threading.Event(),time.monotonic()+5)
+        self.assertEqual(len(manifest),0)
+    def test_hardlink_excluded(self):
+        link=self.a/'hard.zip'
+        try:os.link(self.bf,link)
+        except OSError:self.skipTest('Hard links unavailable')
+        s=self.scan();rows={r['id']:r for r in s['rows']}
+        self.assertEqual(rows['b']['eligible_files'],0)
+        self.assertEqual(rows['a']['eligible_files'],1)
+        self.assertTrue(link.exists())
+    def test_symlink_never_followed(self):
+        try:(self.a/'link').symlink_to(self.private,target_is_directory=True)
+        except OSError:self.skipTest('Symlink privilege unavailable')
+        s=self.scan();row=next(x for x in s['rows'] if x['id']=='a')
+        self.assertEqual(row['eligible_files'],1)
+        self.assertTrue(self.priv.exists())
+    def test_replaced_directory_blocked(self):
+        try:
+            probe=self.root/'probe';probe.symlink_to(self.private,target_is_directory=True);probe.unlink()
+        except OSError:self.skipTest('Symlink privilege unavailable')
+        s=self.scan();p=self.e.create_plan(s['scan_id'],['a'])
+        self.a.rename(self.root/'oldA')
+        self.a.symlink_to(self.private,target_is_directory=True)
+        self.e.start_cleanup(p['token'],'CLEAN SELECTED');result=self.wait(('cleaned',))
+        self.assertTrue(self.priv.exists());self.assertEqual(result['cleanup']['rows'][0]['blocked'],1)
+    def test_partial_no_cleanup(self):
+        for i in range(5):(self.a/f'{i}.zip').write_bytes(b'x')
+        row,mf=scan_rule(self.rules[0],threading.Event(),time.monotonic()+10,max_files=2)
+        self.assertEqual(row['status'],'partial');self.assertEqual(mf,[])
+    def test_custom_exclusion(self):
+        self.e.start_scan(False,(self.a,));s=self.wait()
+        row=next(x for x in s['rows'] if x['id']=='a')
+        self.assertEqual(row['status'],'protected')
+        self.assertTrue(self.af.exists())
+    def test_cancelled_scan_no_manifest(self):
+        cancel=threading.Event();cancel.set()
+        row,mf=scan_rule(self.rules[0],cancel,time.monotonic()+5)
+        self.assertEqual(row['status'],'partial');self.assertFalse(mf)
+    def test_locked_or_denied_simulated(self):
+        self.e.unlink=lambda r,root:'locked_or_denied'
+        s=self.scan();p=self.e.create_plan(s['scan_id'],['a'])
+        self.e.start_cleanup(p['token'],'CLEAN SELECTED');s=self.wait(('cleaned',))
+        self.assertEqual(s['cleanup']['rows'][0]['locked_or_denied'],1);self.assertTrue(self.af.exists())
+    def test_local_log_no_individual_filenames(self):
+        self.scan()
+        logs=list((self.root/'logs').glob('*.jsonl'));self.assertEqual(len(logs),1)
+        text=logs[0].read_text();self.assertNotIn('a.zip',text);self.assertNotIn('private.zip',text)
+    def test_custom_folder_policy(self):
+        profile=self.root/'Users'/'Person'
+        volumes=[{'drive':str(self.root)}]
+        self.assertFalse(custom_allowed(profile/'Desktop',volumes,profile))
+        self.assertFalse(custom_allowed(profile/'Desktop'/'My CV & GD',volumes,profile))
+        self.assertFalse(custom_allowed(self.root/'Users'/'Other'/'Data',volumes,profile))
+        self.assertFalse(custom_allowed(profile/'AppData'/'Local'/'Browser',volumes,profile))
+        self.assertTrue(custom_allowed(profile/'Desktop'/'SafeFolder',volumes,profile))
+        self.assertTrue(custom_allowed(self.root/'Installers',volumes,profile))
+    def test_cleanup_locked_by_qa_gate(self):
+        self.e.cleanup_enabled=False
+        s=self.scan()
+        self.assertFalse(s['cleanup_enabled'])
+        with self.assertRaises(ValueError):self.e.create_plan(s['scan_id'],['a'])
+        self.assertTrue(self.af.exists())
+    def test_http_local_auth_and_cleanup_flow(self):
+        token=secrets.token_urlsafe(20)
+        server=LocalServer(self.e,token)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        port=server.server_port
+        def req(path,body={},auth=True,origin=None,host=None):
+            conn=http.client.HTTPConnection('127.0.0.1',port,timeout=5)
+            headers={'Content-Type':'application/json','Origin':origin or server.origin}
+            if auth:headers['X-Local-Token']=token
+            if host:headers['Host']=host
+            conn.request('POST',path,json.dumps(body),headers)
+            r=conn.getresponse();code=r.status;d=json.loads(r.read());conn.close();return code,d
+        try:
+            self.assertEqual(req('/api/state',auth=False)[0],403)
+            self.assertEqual(req('/api/state',origin='http://evil.invalid')[0],403)
+            self.assertEqual(req('/api/state',host='evil.invalid')[0],403)
+            self.assertEqual(req('/api/cleanup',{'token':'x','phrase':'CLEAN SELECTED'})[0],400)
+            self.assertEqual(req('/api/scan',{'deep':False})[0],202)
+            s=self.wait()
+            self.assertEqual(req('/api/plan',{'scan_id':s['scan_id'],'ids':['m']})[0],400)
+            code,p=req('/api/plan',{'scan_id':s['scan_id'],'ids':['b']});self.assertEqual(code,200)
+            self.assertTrue(self.bf.exists())
+            self.assertEqual(req('/api/cleanup',{'token':p['token'],'phrase':'CLEAN SELECTED','path':str(self.a)})[0],400)
+            self.assertEqual(req('/api/cleanup',{'token':p['token'],'phrase':'CLEAN SELECTED'})[0],202)
+            self.wait(('cleaned',));self.assertFalse(self.bf.exists());self.assertTrue(self.af.exists())
+        finally:server.shutdown();server.server_close()
+
+@unittest.skipUnless(os.name=='nt','Requires actual Windows kernel; run RUN_TESTS.cmd on Windows')
+class WindowsNativeTests(unittest.TestCase):
+    def test_native_exclusive_handle_fixture(self):
+        with tempfile.TemporaryDirectory(prefix='StorageSentryNativeTest-') as d:
+            root=Path(d);f=root/'fixture.zip';f.write_bytes(b'fixture only')
+            rec=FileRecord.from_stat(f,f.lstat())
+            result=windows_unlink(rec,root)
+            self.assertEqual(result,'deleted')
+            self.assertFalse(f.exists())
+    def test_native_changed_file_fixture(self):
+        with tempfile.TemporaryDirectory(prefix='StorageSentryNativeTest-') as d:
+            root=Path(d);f=root/'fixture.zip';f.write_bytes(b'fixture')
+            rec=FileRecord.from_stat(f,f.lstat());f.write_bytes(b'changed data')
+            self.assertEqual(windows_unlink(rec,root),'changed');self.assertTrue(f.exists())
+    def test_native_volume_overview(self):
+        self.assertTrue(volume_overview())
+
+if __name__=='__main__':unittest.main(verbosity=2)

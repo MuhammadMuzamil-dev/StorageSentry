@@ -1,0 +1,43 @@
+// Dependency-free UI event-wiring test with a small fake DOM and mocked API.
+// Actual HTTP and filesystems are exercised separately in test_core.py.
+const assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs');
+class Element{
+ constructor(tag='div'){this.tag=tag;this.children=[];this.textContent='';this.value='';this.disabled=false;this.checked=false;this.style={};this.listeners={};this.attrs={};this.open=false}
+ append(e){this.children.push(e)} replaceChildren(){this.children=[]} addEventListener(n,f){this.listeners[n]=f} setAttribute(k,v){this.attrs[k]=v} showModal(){this.open=true} close(){this.open=false} click(){return this.onclick?.()}
+}
+const elements={};const element=id=>elements[id]??(elements[id]=new Element());
+element('filter').value='all';
+let requests=[],cleanupCalls=0;
+const state={phase:'ready',message:'Read-only audit finished',cleanup_enabled:true,scan_id:'fixture',
+ rows:[{id:'a',label:'A',path:'fixture/a',mode:'auto',status:'complete',bytes:100,files:1,eligible_bytes:100,eligible_files:1,note:'fixture',action:'',errors:0,skipped:0},
+ {id:'b',label:'B',path:'fixture/b',mode:'auto',status:'complete',bytes:200,files:1,eligible_bytes:200,eligible_files:1,note:'fixture',action:'',errors:0,skipped:0},
+ {id:'manual',label:'Manual',path:'fixture/m',mode:'manual',status:'complete',bytes:100,files:1,eligible_bytes:0,eligible_files:0,note:'manual',action:'test',errors:0,skipped:0}],drives:[],discovery:[]};
+const context={document:{getElementById:element,createElement:t=>new Element(t),querySelectorAll:()=>[]},location:{hash:'#test-token'},
+ fetch:async(url,opts)=>{const body=JSON.parse(opts.body);requests.push({url,body,headers:opts.headers});let data={ok:true};
+  if(url==='/api/state')data=state;
+  if(url==='/api/history')data={history:[]};
+  if(url==='/api/plan'){assert.deepEqual(body.ids,['a']);data={token:'preview-only',rows:[{label:'A',path:'fixture/a',files:1,bytes:100}]}}
+  if(url==='/api/cleanup'){cleanupCalls++;assert.deepEqual(body,{token:'preview-only',phrase:'CLEAN SELECTED'})}
+  return {ok:true,json:async()=>data}},
+ confirm:()=>true,setInterval:()=>{},setTimeout,URL,Blob,console};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync('ui.js','utf8'),context);
+(async()=>{
+ await new Promise(r=>setTimeout(r,10));
+ assert.equal(element('preview').disabled,true);
+ const all=element('rows').children.flatMap(tr=>tr.children.flatMap(td=>td.children));
+ const a=all.find(x=>x.attrs?.['aria-label']==='Select A');
+ const b=all.find(x=>x.attrs?.['aria-label']==='Select B');
+ const m=all.find(x=>x.attrs?.['aria-label']==='Select Manual');
+ assert(a&&b&&m);assert.equal(m.disabled,true);assert.equal(b.checked,false);
+ a.checked=true;a.listeners.change();
+ assert.equal(element('preview').disabled,false);
+ await element('preview').onclick();assert.equal(element('confirm').open,true);assert.equal(element('execute').disabled,true);
+ element('abort').onclick();assert.equal(cleanupCalls,0);
+ await element('preview').onclick();
+ element('phrase').value='WRONG';element('phrase').oninput();assert.equal(element('execute').disabled,true);
+ element('phrase').value='CLEAN SELECTED';element('phrase').oninput();assert.equal(element('execute').disabled,false);
+ await element('execute').onclick();assert.equal(cleanupCalls,1);
+ assert(requests.every(r=>r.headers['X-Local-Token']==='test-token'));
+ console.log('PASS: UI mock DOM/API — initial unselected, manual row disabled, exact checkbox plan, cancelled preview, typed confirmation, cleanup token and local auth header.');
+})().catch(e=>{console.error(e);process.exitCode=1});
