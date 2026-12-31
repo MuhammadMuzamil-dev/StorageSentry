@@ -2,7 +2,7 @@
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>StorageSentry</title><link rel="stylesheet" href="/style.css"></head>
 <body>
-<header><div><h1>StorageSentry</h1><p>Local storage audit and controlled cache cleanup</p></div><span id="status-pill">Ready</span></header>
+<header><div><h1>StorageSentry v1.1</h1><p>Local storage audit and controlled cache cleanup</p></div><span id="status-pill">Ready</span></header>
 <main>
 <section class="panel controls" aria-label="Audit controls">
  <div><h2>Audit</h2><p>Nothing is deleted by scanning. Private and protected locations are excluded.</p></div>
@@ -10,7 +10,7 @@
  <details><summary>Extra privacy exclusions (optional)</summary><p>Enter absolute folder paths, one per line. These are excluded from this scan; the built-in protected folders always remain excluded.</p><textarea id="exclusions" rows="3" placeholder="D:\PrivateProjects"></textarea></details><details><summary>Inspect selected non-sensitive folders (read-only)</summary><p>Optional: enter up to 5 exact folder paths, one per line. Choose only folders you have verified are not confidential. Whole user folders and protected paths are blocked. These results are never cleanable.</p><textarea id="custom-paths" rows="3" placeholder="D:\Installers"></textarea></details><p id="gate" class="small"></p><p id="job-message" role="status" aria-live="polite">Ready to scan.</p>
 </section>
 <section class="panel"><h2>Fixed drives</h2><div id="drives" class="drive-grid"><p>Run a scan to load disk information.</p></div><div id="metrics"></div></section>
-<section class="panel"><div class="heading"><div><h2>Cache audit</h2><p>Sizes are logical bytes. Only eligible snapshot files in selected rows can be removed.</p></div><button id="report" disabled>Export JSON report</button></div>
+<section class="panel"><div class="heading"><div><h2>Cache audit</h2><p>Measured = logical size of scanned files. Eligible = files matching the strict automatic cleanup policy, not all reclaimable data. Manual actions and read-only locations are not selectable.</p></div><button id="report" disabled>Export JSON report</button></div>
  <div class="actions"><label for="filter">Show</label><select id="filter"><option value="all">All locations</option><option value="eligible">Eligible cleanup</option><option value="manual">Manual cleanup</option><option value="present">Existing locations</option></select><button id="clear">Clear selection</button><button id="preview" class="primary" disabled>Preview selected cleanup</button></div>
  <p id="selected-summary" role="status">No selection.</p>
  <div class="table-wrap"><table><thead><tr><th>Choose</th><th>Category / exact location</th><th>Measured</th><th>Eligible</th><th>Decision / instructions</th></tr></thead><tbody id="rows"><tr><td colspan="5">Run a scan to inspect known cache locations.</td></tr></tbody></table></div>

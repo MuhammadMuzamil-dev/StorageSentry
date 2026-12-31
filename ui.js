@@ -2,7 +2,7 @@
 const token=location.hash.slice(1);
 const $=id=>document.getElementById(id);
 let state={phase:'idle',rows:[],drives:[],discovery:[]}, selected=new Set(), plan=null, lastScan=null;
-let polling=false, ended=false, lastRendered='';
+let polling=false, ended=false, lastRendered='', lastHistoryEvent='';
 const fmt=n=>{n=Number(n)||0;return n>=1073741824?(n/1073741824).toFixed(2)+' GiB':n>=1048576?(n/1048576).toFixed(1)+' MiB':n>=1024?(n/1024).toFixed(1)+' KiB':n+' B'};
 function node(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
 function clear(id){$(id).replaceChildren()}
@@ -11,6 +11,20 @@ function add(parent,tag,text,cls){const el=node(tag,text,cls);parent.append(el);
 async function api(path,data={}){const r=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Local-Token':token},body:JSON.stringify(data),cache:'no-store'});let d=await r.json();if(!r.ok)throw Error(d.error||'Request failed');return d}
 function message(t,error=false){$('job-message').textContent=t;$('job-message').className=error?'error':''}
 function eligible(r){return state.cleanup_enabled===true && state.phase==='ready' && r.mode==='auto' && r.status==='complete' && r.eligible_files>0}
+function decisionReason(r){
+ if(r.status!=='complete')return 'Unavailable: '+r.status+' (no automatic cleanup).';
+ if(r.mode==='manual')return 'Manual action only: use the supported command or settings below.';
+ if(r.mode!=='auto')return 'Read-only: not approved for automatic deletion.';
+ if(!r.eligible_files)return 'No eligible files matched the automatic cleanup policy.';
+ if(!state.cleanup_enabled)return 'Locked: run RUN_TESTS.cmd, then restart.';
+ if(state.phase!=='ready')return 'Wait for a finished scan.';
+ return 'Selectable: review and preview before confirming.';
+}
+const reasonLabels={manual:'Manual action',read_only:'Read-only',link_or_identity:'Multiple links or unknown identity',age:'Too recent (mtime/ctime)',extension:'Extension not allowed',readonly_attribute:'Read-only attribute',candidate:'Matched file policy'};
+function reasonSummary(r){
+ if(r.mode!=='auto')return '';
+ return Object.entries(r.eligibility_reasons||{}).filter(([,n])=>n>0).map(([key,n])=>(reasonLabels[key]||key)+': '+n.toLocaleString()).join(' · ');
+}
 function chosen(){return state.rows.filter(r=>selected.has(r.id)&&eligible(r))}
 function updateSelection(){
  const rows=chosen();$('selected-summary').textContent=rows.length+' selected categories · '+rows.reduce((n,r)=>n+r.eligible_files,0).toLocaleString()+' eligible files · '+fmt(rows.reduce((n,r)=>n+r.eligible_bytes,0));
@@ -23,11 +37,12 @@ function drawRows(){
  if(!rows.length){td(add($('rows'),'tr'),'No matching locations.').colSpan=5;updateSelection();return}
  rows.sort((a,b)=>b.bytes-a.bytes);
  for(const r of rows){
-  const tr=add($('rows'),'tr');const c=td(tr);const input=node('input');input.type='checkbox';input.disabled=!eligible(r);input.checked=selected.has(r.id)&&eligible(r);input.setAttribute('aria-label','Select '+r.label);input.addEventListener('change',()=>{input.checked?selected.add(r.id):selected.delete(r.id);updateSelection()});c.append(input);
+  const tr=add($('rows'),'tr');const c=td(tr);const input=node('input');input.type='checkbox';input.disabled=!eligible(r);input.checked=selected.has(r.id)&&eligible(r);input.setAttribute('aria-label','Select '+r.label);input.title=decisionReason(r);input.addEventListener('change',()=>{input.checked?selected.add(r.id):selected.delete(r.id);updateSelection()});c.append(input);
   const name=td(tr);add(name,'strong',r.label);add(name,'span',r.path,'path');openRow(r,name);
   td(tr,fmt(r.bytes)+' · '+r.files.toLocaleString()+' files','num');
   td(tr,fmt(r.eligible_bytes)+' · '+r.eligible_files.toLocaleString(),'num');
-  const decision=td(tr);add(decision,'span',r.mode.toUpperCase()+' · '+r.status,'tag '+r.mode);add(decision,'p',r.note,'small');
+  const decision=td(tr);add(decision,'span',r.mode.toUpperCase()+' · '+r.status,'tag '+r.mode);add(decision,'p',decisionReason(r),'small');add(decision,'p',r.note,'small');
+  const reasons=reasonSummary(r);if(reasons)add(decision,'p',reasons,'small');if(r.withheld_candidates)add(decision,'p',r.withheld_candidates+' matched files withheld because scan coverage was incomplete.','small');
   if(r.action)add(decision,'code',r.action,'path');if(r.errors||r.skipped)add(decision,'p',r.errors+' errors; '+r.skipped+' skipped entries','small');
  }
  updateSelection();
@@ -42,7 +57,10 @@ function render(){
  for(const d of state.drives||[]){const box=add($('drives'),'div',undefined,'drive');add(box,'span',d.drive);add(box,'strong',fmt(d.free)+' free');add(box,'span',fmt(d.total)+' total','meta');const bar=add(box,'div',undefined,'bar'+(d.free/d.total<.1?' low':''));const span=add(bar,'span');span.style.width=(d.total?Math.min(100,Math.max(0,d.used/d.total*100)):0)+'%'}
  if(!state.drives?.length)add($('drives'),'p','No fixed-drive data available.');
  const m=state.metrics||{};$('metrics').textContent=m.ram_total?'RAM free: '+fmt(m.ram_free)+' / '+fmt(m.ram_total)+' · Pagefile allocated: '+fmt(m.pagefile_allocated)+' · Used: '+fmt(m.pagefile_used):m.status||'';
- drawRows();clear('discovery');
+ drawRows();
+ const completeEvent=state.scan_id&&['ready','cleaned','cancelled'].includes(state.phase)?state.scan_id+':'+state.phase:'';
+ if(completeEvent&&completeEvent!==lastHistoryEvent){lastHistoryEvent=completeEvent;history()}
+ clear('discovery');
  for(const r of state.discovery||[]){const tr=add($('discovery'),'tr');const cell=td(tr,r.path,'path');openRow(r,cell);td(tr,fmt(r.bytes),'num');td(tr,r.files.toLocaleString());td(tr,r.status+'; '+r.skipped+' skipped; '+r.errors+' errors')}
  if(!state.discovery?.length)td(add($('discovery'),'tr'),'No discovery results.').colSpan=4;
  const dis=state.discovery_status;$('discovery-note').textContent=dis?'Coverage: '+(dis.partial?'Partial/budget limited':'Completed within scope')+'; '+dis.skipped_roots+' skipped root entries.':'';

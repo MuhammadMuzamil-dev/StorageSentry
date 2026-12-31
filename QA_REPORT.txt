@@ -1,11 +1,11 @@
-StorageSentry v1.0 — fixture QA, 31 December 2026
-Host: Linux / Python 3.12. No actual PC cache files accessed.
-Python test suite:
+StorageSentry v1.1 — 31 December 2026
+Host: Linux isolated dummy fixtures only; actual PC caches not accessed.
 test_cancelled_scan_no_manifest (test_core.FixtureTests.test_cancelled_scan_no_manifest) ... ok
 test_changed_and_new_file_skipped (test_core.FixtureTests.test_changed_and_new_file_skipped) ... ok
 test_cleanup_locked_by_qa_gate (test_core.FixtureTests.test_cleanup_locked_by_qa_gate) ... ok
 test_custom_exclusion (test_core.FixtureTests.test_custom_exclusion) ... ok
 test_custom_folder_policy (test_core.FixtureTests.test_custom_folder_policy) ... ok
+test_eligibility_diagnostics_match_policy (test_core.FixtureTests.test_eligibility_diagnostics_match_policy) ... ok
 test_file_extension_restriction_and_age (test_core.FixtureTests.test_file_extension_restriction_and_age) ... ok
 test_hardlink_excluded (test_core.FixtureTests.test_hardlink_excluded) ... ok
 test_http_local_auth_and_cleanup_flow (test_core.FixtureTests.test_http_local_auth_and_cleanup_flow) ... ok
@@ -22,10 +22,9 @@ test_native_exclusive_handle_fixture (test_core.WindowsNativeTests.test_native_e
 test_native_volume_overview (test_core.WindowsNativeTests.test_native_volume_overview) ... skipped 'Requires actual Windows kernel; run RUN_TESTS.cmd on Windows'
 
 ----------------------------------------------------------------------
-Ran 19 tests in 0.866s
+Ran 20 tests in 0.862s
 
 OK (skipped=3)
-UI JavaScript syntax: node --check ui.js — PASS
 PASS: UI mock DOM/API — initial unselected, manual row disabled, exact checkbox plan, cancelled preview, typed confirmation, cleanup token and local auth header.
-Real browser test: NOT EXECUTED — Chromium wrapper present but actual binary missing on Linux testing host.
-Native Windows QA required and enforced by app. Run RUN_TESTS.cmd on the target.
+
+JS syntax: PASS. Native Windows tests and actual Windows browser interaction not executed here. Run RUN_TESTS.cmd locally.

@@ -131,7 +131,7 @@ def scan_rule(rule, cancel, deadline, *, max_files=MAX_FILES, max_depth=MAX_DEPT
     root=rule.path
     row={'id':rule.id,'label':rule.label,'path':str(root),'mode':rule.mode,'note':rule.note,
          'action':rule.action,'bytes':0,'files':0,'eligible_bytes':0,'eligible_files':0,
-         'skipped':0,'errors':0,'status':'complete'}
+         'skipped':0,'errors':0,'status':'complete','eligibility_reasons':{},'withheld_candidates':0}
     manifest=[]
     if protected(root) or any(within(root,x) for x in exclusions):
         row.update(status='protected', mode='info')
@@ -174,14 +174,23 @@ def scan_rule(rule, cancel, deadline, *, max_files=MAX_FILES, max_depth=MAX_DEPT
                         if not is_regular(s):
                             row['skipped']+=1; continue
                         row['files']+=1; row['bytes']+=s.st_size
-                        if (rule.mode=='auto' and s.st_nlink==1 and s.st_ino!=0
-                            and s.st_mtime_ns<=cutoff and s.st_ctime_ns<=cutoff
-                            and p.suffix.casefold() in rule.extensions and not attrs&1):
+                        # Count metadata-only decisions, using exactly the existing predicates.
+                        # Each measured file gets one primary reason; excluded entries are separate.
+                        if rule.mode!='auto': reason='manual' if rule.mode=='manual' else 'read_only'
+                        elif s.st_nlink!=1 or s.st_ino==0: reason='link_or_identity'
+                        elif s.st_mtime_ns>cutoff or s.st_ctime_ns>cutoff: reason='age'
+                        elif p.suffix.casefold() not in rule.extensions: reason='extension'
+                        elif attrs&1: reason='readonly_attribute'
+                        else:
+                            reason='candidate'
                             manifest.append(FileRecord.from_stat(p,s))
+                        counts=row['eligibility_reasons']
+                        counts[reason]=counts.get(reason,0)+1
                     except OSError: row['errors']+=1
         except OSError: row['errors']+=1
     if row['errors'] or row['status']!='complete':
         row['status']='partial' if row['status']=='complete' else row['status']
+        row['withheld_candidates']=len(manifest)
         manifest=[]  # Fail closed: a partial category is never cleanable.
     row['eligible_files']=len(manifest)
     row['eligible_bytes']=sum(x.size for x in manifest)

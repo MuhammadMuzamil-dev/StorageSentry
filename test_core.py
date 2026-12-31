@@ -77,6 +77,20 @@ class FixtureTests(unittest.TestCase):
         older=Rule('age','Age',self.a,'auto','fixture',30,('.zip',))
         row,manifest=scan_rule(older,threading.Event(),time.monotonic()+5)
         self.assertEqual(len(manifest),0)
+    def test_eligibility_diagnostics_match_policy(self):
+        wrong=self.a/'document.docx';wrong.write_bytes(b'keep')
+        row,mf=scan_rule(self.rules[0],threading.Event(),time.monotonic()+5)
+        self.assertEqual(row['eligibility_reasons'],{'candidate':1,'extension':1})
+        self.assertEqual(sum(row['eligibility_reasons'].values()),row['files'])
+        self.assertEqual(row['eligible_files'],len(mf))
+        fresh=Rule('fresh','Recent',self.a,'auto','fixture',7,('.zip',))
+        row,mf=scan_rule(fresh,threading.Event(),time.monotonic()+5)
+        self.assertEqual(row['eligibility_reasons'],{'age':2})
+        self.assertEqual(row['eligible_files'],0)
+        row,mf=scan_rule(self.rules[2],threading.Event(),time.monotonic()+5)
+        self.assertEqual(row['eligibility_reasons'],{'manual':1})
+        self.assertEqual(row['eligible_files'],0)
+        self.assertTrue(all(p.exists() for p in (self.af,wrong,self.mf,self.priv)))
     def test_hardlink_excluded(self):
         link=self.a/'hard.zip'
         try:os.link(self.bf,link)

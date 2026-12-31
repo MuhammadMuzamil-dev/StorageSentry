@@ -1,10 +1,22 @@
 # StorageSentry — Local Windows Storage Auditor & Cleaner
-Version 1.0 • 31 December 2026 • Windows 10/11 target
+Version 1.1 • 31 December 2026 • Windows 10/11 target
 
 A small, source-readable, on-demand tool designed for Muzamil's low-space Windows PC.
 It is intentionally conservative: **audit first, verify, select, preview, confirm, clean, rescan**.
 No third-party Python package, installation, scheduled task, cloud service, telemetry, AI model,
 credential access, or administrator rights are required.
+
+## V1.1 eligibility diagnostic update
+
+V1.0's deletion rules and Windows test gate are unchanged. Each measured AUTO file now has one
+primary classification (links/unknown identity, timestamp, extension, read-only attribute, or
+candidate). Counts are aggregate only; skipped entries are separate. Partial coverage withholds
+all matching candidates. A match is not proof of free disk recovery or absence of a lock; the
+deletion-time native verification still applies. Manual/vendor actions remain manual; INFO and
+deep discovery are always read-only. The UI shows why each checkbox is disabled and refreshes
+local history automatically on a completed scan/cleanup. Re-run RUN_TESTS.cmd in the new
+extracted folder: the file fingerprint invalidates previous QA stamps. No actual cleanup
+occurs during tests (only isolated dummy fixtures).
 
 ## Quick start (Roman Urdu)
 
