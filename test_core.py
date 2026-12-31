@@ -2,7 +2,7 @@
 import unittest, tempfile, os, time, threading, json, http.client, secrets
 from pathlib import Path
 from core import (Auditor,Rule,FileRecord,scan_rule,safe_unlink_test,windows_unlink,
-                  path_chain_safe,protected,volume_overview,custom_allowed)
+                  path_chain_safe,protected,volume_overview,custom_allowed,windows_probe)
 from app import LocalServer
 
 class FixtureTests(unittest.TestCase):
@@ -46,16 +46,16 @@ class FixtureTests(unittest.TestCase):
     def test_plan_no_deletion_and_exact_selection(self):
         s=self.scan();p=self.e.create_plan(s['scan_id'],['a'])
         self.assertTrue(self.af.exists());self.assertTrue(self.bf.exists())
-        self.e.start_cleanup(p['token'],'CLEAN SELECTED');s=self.wait(('cleaned',))
+        self.e.start_cleanup(p['token'],'CLEAN SELECTED',[f['id'] for f in p['files']]);s=self.wait(('cleaned',))
         self.assertFalse(self.af.exists());self.assertTrue(self.bf.exists());self.assertTrue(self.mf.exists());self.assertTrue(self.priv.exists())
         self.assertEqual(s['cleanup']['rows'][0]['deleted'],1)
         self.assertIn('logical_bytes',s['cleanup']['rows'][0])
-        with self.assertRaises(ValueError):self.e.start_cleanup(p['token'],'CLEAN SELECTED')
+        with self.assertRaises(ValueError):self.e.start_cleanup(p['token'],'CLEAN SELECTED',[f['id'] for f in p['files']])
     def test_changed_and_new_file_skipped(self):
         s=self.scan();p=self.e.create_plan(s['scan_id'],['a'])
         self.af.write_bytes(b'changed')
         new=self.a/'new.zip';new.write_bytes(b'new')
-        self.e.start_cleanup(p['token'],'CLEAN SELECTED');s=self.wait(('cleaned',))
+        self.e.start_cleanup(p['token'],'CLEAN SELECTED',[f['id'] for f in p['files']]);s=self.wait(('cleaned',))
         self.assertTrue(self.af.exists());self.assertTrue(new.exists())
         self.assertEqual(s['cleanup']['rows'][0]['changed'],1)
     def test_tampering_and_expiry(self):
@@ -64,10 +64,10 @@ class FixtureTests(unittest.TestCase):
             with self.assertRaises(ValueError):self.e.create_plan(s['scan_id'],ids)
         with self.assertRaises(ValueError):self.e.create_plan('stale',['a'])
         p=self.e.create_plan(s['scan_id'],['a'])
-        with self.assertRaises(ValueError):self.e.start_cleanup('bad','CLEAN SELECTED')
-        with self.assertRaises(ValueError):self.e.start_cleanup(p['token'],'yes')
+        with self.assertRaises(ValueError):self.e.start_cleanup('bad','CLEAN SELECTED',[f['id'] for f in p['files']])
+        with self.assertRaises(ValueError):self.e.start_cleanup(p['token'],'yes',[f['id'] for f in p['files']])
         self.e.plan['expires']=time.monotonic()-1
-        with self.assertRaises(ValueError):self.e.start_cleanup(p['token'],'CLEAN SELECTED')
+        with self.assertRaises(ValueError):self.e.start_cleanup(p['token'],'CLEAN SELECTED',[f['id'] for f in p['files']])
         self.assertTrue(self.af.exists())
     def test_file_extension_restriction_and_age(self):
         (self.a/'important.docx').write_bytes(b'keep')
@@ -112,7 +112,7 @@ class FixtureTests(unittest.TestCase):
         s=self.scan();p=self.e.create_plan(s['scan_id'],['a'])
         self.a.rename(self.root/'oldA')
         self.a.symlink_to(self.private,target_is_directory=True)
-        self.e.start_cleanup(p['token'],'CLEAN SELECTED');result=self.wait(('cleaned',))
+        self.e.start_cleanup(p['token'],'CLEAN SELECTED',[f['id'] for f in p['files']]);result=self.wait(('cleaned',))
         self.assertTrue(self.priv.exists());self.assertEqual(result['cleanup']['rows'][0]['blocked'],1)
     def test_partial_no_cleanup(self):
         for i in range(5):(self.a/f'{i}.zip').write_bytes(b'x')
@@ -130,7 +130,7 @@ class FixtureTests(unittest.TestCase):
     def test_locked_or_denied_simulated(self):
         self.e.unlink=lambda r,root:'locked_or_denied'
         s=self.scan();p=self.e.create_plan(s['scan_id'],['a'])
-        self.e.start_cleanup(p['token'],'CLEAN SELECTED');s=self.wait(('cleaned',))
+        self.e.start_cleanup(p['token'],'CLEAN SELECTED',[f['id'] for f in p['files']]);s=self.wait(('cleaned',))
         self.assertEqual(s['cleanup']['rows'][0]['locked_or_denied'],1);self.assertTrue(self.af.exists())
     def test_local_log_no_individual_filenames(self):
         self.scan()
@@ -151,6 +151,31 @@ class FixtureTests(unittest.TestCase):
         self.assertFalse(s['cleanup_enabled'])
         with self.assertRaises(ValueError):self.e.create_plan(s['scan_id'],['a'])
         self.assertTrue(self.af.exists())
+    def test_exact_per_file_selection(self):
+        other=self.a/'another.zip';other.write_bytes(b'keep')
+        s=self.scan();p=self.e.create_plan(s['scan_id'],['a'])
+        self.assertEqual(len(p['files']),2)
+        chosen=next(f for f in p['files'] if f['path']==str(self.af))
+        self.assertIn('modified',chosen);self.assertIn('created_or_changed',chosen)
+        for bad in ([],['bad'],[chosen['id'],chosen['id']]):
+            with self.assertRaises(ValueError):self.e.start_cleanup(p['token'],'CLEAN SELECTED',bad)
+        self.e.start_cleanup(p['token'],'CLEAN SELECTED',[chosen['id']]);self.wait(('cleaned',))
+        self.assertFalse(self.af.exists());self.assertTrue(other.exists());self.assertTrue(self.bf.exists())
+
+    def test_probe_blocks_held_candidates(self):
+        self.e.probe=lambda rec,root:'locked_or_denied' if rec.path==self.af else 'verified'
+        s=self.scan();r=next(r for r in s['rows'] if r['id']=='a')
+        self.assertEqual(r['policy_matched_files'],1);self.assertEqual(r['eligible_files'],0)
+        self.assertEqual(r['eligibility_reasons']['native_locked_or_denied'],1)
+        self.assertTrue(self.af.exists())
+
+    def test_fresh_log_not_selected(self):
+        log=self.a/'today.log';log.write_bytes(b'active')
+        self.rules[0]=Rule('a','Temp',self.a,'auto','fixture',0,('.zip',))
+        s=self.scan();p=self.e.create_plan(s['scan_id'],['a'])
+        self.assertEqual([f['path'] for f in p['files']],[str(self.af)])
+        self.assertTrue(log.exists())
+
     def test_http_local_auth_and_cleanup_flow(self):
         token=secrets.token_urlsafe(20)
         server=LocalServer(self.e,token)
@@ -176,7 +201,7 @@ class FixtureTests(unittest.TestCase):
             code,p=req('/api/plan',{'scan_id':s['scan_id'],'ids':['b']});self.assertEqual(code,200)
             self.assertTrue(self.bf.exists())
             self.assertEqual(req('/api/cleanup',{'token':p['token'],'phrase':'CLEAN SELECTED','path':str(self.a)})[0],400)
-            self.assertEqual(req('/api/cleanup',{'token':p['token'],'phrase':'CLEAN SELECTED'})[0],202)
+            self.assertEqual(req('/api/cleanup',{'token':p['token'],'phrase':'CLEAN SELECTED','file_ids':[f['id'] for f in p['files']]})[0],202)
             self.wait(('cleaned',));self.assertFalse(self.bf.exists());self.assertTrue(self.af.exists())
         finally:server.shutdown();server.server_close()
 
@@ -186,9 +211,28 @@ class WindowsNativeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='StorageSentryNativeTest-') as d:
             root=Path(d);f=root/'fixture.zip';f.write_bytes(b'fixture only')
             rec=FileRecord.from_stat(f,f.lstat())
+            self.assertEqual(windows_probe(rec,root),'verified');self.assertTrue(f.exists())
             result=windows_unlink(rec,root)
             self.assertEqual(result,'deleted')
             self.assertFalse(f.exists())
+    def test_native_probe_locked_fixture(self):
+        import ctypes as c
+        from ctypes import wintypes as w
+        with tempfile.TemporaryDirectory(prefix='StorageSentryNativeTest-') as d:
+            root=Path(d);f=root/'fixture.zip';f.write_bytes(b'dummy')
+            rec=FileRecord.from_stat(f,f.lstat())
+            k=c.WinDLL('kernel32',use_last_error=True)
+            k.CreateFileW.argtypes=[w.LPCWSTR,w.DWORD,w.DWORD,c.c_void_p,w.DWORD,w.DWORD,w.HANDLE]
+            k.CreateFileW.restype=w.HANDLE
+            k.CloseHandle.argtypes=[w.HANDLE]
+            handle=k.CreateFileW(str(f),0x80000000,1,None,3,0,None)
+            self.assertNotIn(handle,(None,c.c_void_p(-1).value))
+            try:
+                self.assertEqual(windows_probe(rec,root),'locked_or_denied')
+                self.assertTrue(f.exists())
+            finally:k.CloseHandle(handle)
+            self.assertEqual(windows_probe(rec,root),'verified')
+            self.assertTrue(f.exists())
     def test_native_changed_file_fixture(self):
         with tempfile.TemporaryDirectory(prefix='StorageSentryNativeTest-') as d:
             root=Path(d);f=root/'fixture.zip';f.write_bytes(b'fixture')

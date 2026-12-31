@@ -1,0 +1,42 @@
+StorageSentry v1.2 — 31 December 2026
+Linux isolated dummy fixtures only, no real user cache accessed.
+test_cancelled_scan_no_manifest (test_core.FixtureTests.test_cancelled_scan_no_manifest) ... ok
+test_changed_and_new_file_skipped (test_core.FixtureTests.test_changed_and_new_file_skipped) ... ok
+test_cleanup_locked_by_qa_gate (test_core.FixtureTests.test_cleanup_locked_by_qa_gate) ... ok
+test_custom_exclusion (test_core.FixtureTests.test_custom_exclusion) ... ok
+test_custom_folder_policy (test_core.FixtureTests.test_custom_folder_policy) ... ok
+test_eligibility_diagnostics_match_policy (test_core.FixtureTests.test_eligibility_diagnostics_match_policy) ... ok
+test_file_extension_restriction_and_age (test_core.FixtureTests.test_file_extension_restriction_and_age) ... ok
+test_hardlink_excluded (test_core.FixtureTests.test_hardlink_excluded) ... ok
+test_http_local_auth_and_cleanup_flow (test_core.FixtureTests.test_http_local_auth_and_cleanup_flow) ... ok
+test_local_log_no_individual_filenames (test_core.FixtureTests.test_local_log_no_individual_filenames) ... ok
+test_locked_or_denied_simulated (test_core.FixtureTests.test_locked_or_denied_simulated) ... ok
+test_partial_no_cleanup (test_core.FixtureTests.test_partial_no_cleanup) ... ok
+test_plan_no_deletion_and_exact_selection (test_core.FixtureTests.test_plan_no_deletion_and_exact_selection) ... ok
+test_replaced_directory_blocked (test_core.FixtureTests.test_replaced_directory_blocked) ... ok
+test_scan_read_only_and_protected (test_core.FixtureTests.test_scan_read_only_and_protected) ... ok
+test_symlink_never_followed (test_core.FixtureTests.test_symlink_never_followed) ... ok
+test_tampering_and_expiry (test_core.FixtureTests.test_tampering_and_expiry) ... ok
+test_native_changed_file_fixture (test_core.WindowsNativeTests.test_native_changed_file_fixture) ... skipped 'Requires actual Windows kernel; run RUN_TESTS.cmd on Windows'
+test_native_exclusive_handle_fixture (test_core.WindowsNativeTests.test_native_exclusive_handle_fixture) ... skipped 'Requires actual Windows kernel; run RUN_TESTS.cmd on Windows'
+test_native_volume_overview (test_core.WindowsNativeTests.test_native_volume_overview) ... skipped 'Requires actual Windows kernel; run RUN_TESTS.cmd on Windows'
+test_allocation_count_without_double_link (test_deep.DeepFixtureTests.test_allocation_count_without_double_link) ... ok
+test_bounded_output_preserves_totals (test_deep.DeepFixtureTests.test_bounded_output_preserves_totals) ... ok
+test_cancel_and_budget_partial (test_deep.DeepFixtureTests.test_cancel_and_budget_partial) ... ok
+test_deep_auditor_integration (test_deep.DeepFixtureTests.test_deep_auditor_integration) ... ok
+test_growth_comparison (test_deep.DeepFixtureTests.test_growth_comparison) ... ok
+test_hierarchy_exact_logical_and_privacy (test_deep.DeepFixtureTests.test_hierarchy_exact_logical_and_privacy) ... ok
+test_reparse_symlink_skipped (test_deep.DeepFixtureTests.test_reparse_symlink_skipped) ... ok
+test_selected_folder_deep_never_eligible (test_deep.DeepFixtureTests.test_selected_folder_deep_never_eligible) ... ok
+test_windows_identity_fallback_simulated (test_deep.DeepFixtureTests.test_windows_identity_fallback_simulated) ... ok
+test_native_allocated_bytes (test_deep.WindowsNativeDeepTests.test_native_allocated_bytes) ... skipped 'Actual Windows-native fixture required'
+test_native_scandir_identity_to_exclusive_cleanup (test_deep.WindowsNativeDeepTests.test_native_scandir_identity_to_exclusive_cleanup) ... skipped 'Actual Windows-native fixture required'
+
+----------------------------------------------------------------------
+Ran 31 tests in 0.921s
+
+OK (skipped=5)
+PASS: UI mock DOM/API — initial unselected, manual row disabled, exact checkbox plan, cancelled preview, typed confirmation, cleanup token and local auth header.
+
+JavaScript syntax PASS. Mock UI includes tree drill-down and reason mapping.
+Actual Windows-native tests not executed here; 5 pending on target. Chromium actual executable missing; real-browser QA not performed.

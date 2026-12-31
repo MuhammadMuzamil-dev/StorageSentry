@@ -11,6 +11,8 @@ MAX_FILES = 250_000
 MAX_DEPTH = 64
 MAX_DISCOVERY_SECONDS = 180
 PLAN_TTL = 300
+MAX_PLAN_FILES = 200
+MAX_PROBE_FILES = 1000
 DENY_NAMES = {
     'my cv & gd', 'desktop', 'documents', 'downloads', 'pictures', 'videos',
     'music', 'onedrive', 'dropbox', 'icloud drive', 'appdata', 'users',
@@ -72,13 +74,15 @@ class FileRecord:
     mtime_ns: int
     ctime_ns: int
     nlink: int
+    birth_ns: int = 0
     @classmethod
     def from_stat(cls,p,s):
-        return cls(p,s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns,s.st_nlink)
+        return cls(p,s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns,s.st_nlink,getattr(s,'st_birthtime_ns',s.st_ctime_ns if os.name=='nt' else 0))
     def matches(self,s):
         return (is_regular(s) and s.st_dev==self.dev and s.st_ino==self.ino
                 and s.st_size==self.size and s.st_mtime_ns==self.mtime_ns
                 and s.st_ctime_ns==self.ctime_ns and s.st_nlink==self.nlink==1
+                and (not self.birth_ns or getattr(s,'st_birthtime_ns',s.st_ctime_ns)==self.birth_ns)
                 and self.ino != 0)
 
 def windows_rules():
@@ -96,7 +100,7 @@ def windows_rules():
         Rule('vscode-vsix','VS Code extension installer archives',roam/'Code'/'CachedExtensionVSIXs','auto','Only .vsix archives older than 24 hours. Close VS Code; offline reinstall may require a download.',1,('.vsix',)),
         Rule('vscode-cache','VS Code web cache',roam/'Code'/'Cache','info','Read-only; retain while VS Code is running.'),
         Rule('vscode-data','VS Code compiled cache',roam/'Code'/'CachedData','info','Read-only; retain while VS Code is running.'),
-        Rule('user-temp','User temp (old .tmp/.temp only)',local/'Temp','auto','Only .tmp/.temp files older than 7 days; no folders, files in use, links or other extensions.',7,('.tmp','.temp')),
+        Rule('user-temp','User temp (old .tmp/.temp only)',local/'Temp','auto','Only individual .tmp/.temp files with modification and creation/change timestamps older than 7 days. Recent logs and all other extensions are excluded. Age is not proof of inactivity.',7,('.tmp','.temp')),
         Rule('windows-temp','Windows temporary files',win/'Temp','manual','Use Windows Storage > Temporary files; do not manually touch protected Windows folders.',action='Windows Storage settings'),
         Rule('update','Windows Update downloads',win/'SoftwareDistribution'/'Download','manual','Managed by Windows; use built-in Storage settings, not manual deletion.',action='Windows Storage settings'),
         Rule('shader','DirectX shader cache',local/'D3DSCache','manual','Use Windows Temporary files > DirectX Shader Cache.',action='Windows Storage settings'),
@@ -139,7 +143,7 @@ def candidate_metadata(p, cached, rule, cutoff, *, windows=None, stat_fn=None):
     def basic(st):
         attrs=getattr(st,'st_file_attributes',0)
         if not is_regular(st) or attrs&(REPARSE|0x2|0x4|0x1000|0x40000|0x400000): return 'protected_attribute'
-        if st.st_mtime_ns>cutoff or st.st_ctime_ns>cutoff: return 'age'
+        if max(st.st_mtime_ns,st.st_ctime_ns,getattr(st,'st_birthtime_ns',st.st_ctime_ns))>cutoff: return 'age'
         if p.suffix.casefold() not in rule.extensions: return 'extension'
         if attrs&1: return 'readonly_attribute'
         return None
@@ -338,8 +342,8 @@ def safe_unlink_test(record, root):
     except FileNotFoundError: return 'changed'
     except OSError: return 'locked_or_denied'
 
-def windows_unlink(record,root):
-    """Fail-closed Win32 deletion: exclusive handle, canonical path and file ID validation."""
+def windows_file_operation(record,root,delete=False):
+    """Exclusive native handle validation; only delete=True marks the file for removal."""
     if os.name!='nt': return 'blocked'
     if not within(record.path,root) or protected(record.path) or not path_chain_safe(record.path):
         return 'blocked'
@@ -378,10 +382,12 @@ def windows_unlink(record,root):
         ino=(info.index_hi<<32)|info.index_lo
         size=(info.size_hi<<32)|info.size_lo
         stamp=((info.written.dwHighDateTime<<32)|info.written.dwLowDateTime)*100-11644473600000000000
-        if ino!=record.ino or size!=record.size or abs(stamp-record.mtime_ns)>100:
+        created=((info.created.dwHighDateTime<<32)|info.created.dwLowDateTime)*100-11644473600000000000
+        if ino!=record.ino or size!=record.size or abs(stamp-record.mtime_ns)>100 or (record.birth_ns and abs(created-record.birth_ns)>100):
             return 'changed'
         # Revalidate lexical ancestry after acquiring handle; only this exact handle is marked.
         if not path_chain_safe(record.path.parent): return 'blocked'
+        if not delete: return 'verified'
         disposition=Disposition(True)
         if k.SetFileInformationByHandle(h,4,c.byref(disposition),c.sizeof(disposition)):
             result='deleted'
@@ -391,10 +397,41 @@ def windows_unlink(record,root):
     if result=='deleted' and record.path.exists(): return 'not_confirmed'
     return result
 
+def windows_probe(record,root):
+    return windows_file_operation(record,root,False)
+
+def windows_unlink(record,root):
+    return windows_file_operation(record,root,True)
+
+def fixture_probe(record,root):
+    if not within(record.path,root) or protected(record.path) or not path_chain_safe(record.path): return 'blocked'
+    try: return 'verified' if record.matches(record.path.lstat()) else 'changed'
+    except OSError: return 'locked_or_denied'
+
+def verify_manifest(row, manifest, rule, probe, cancel):
+    """Only native-verified candidates are presented as eligible; bounded and fail closed."""
+    row['policy_matched_files']=len(manifest)
+    row['policy_matched_bytes']=sum(f.size for f in manifest)
+    good=[]; deadline=time.monotonic()+12
+    counts=row['eligibility_reasons']
+    for idx,rec in enumerate(manifest):
+        if idx>=MAX_PROBE_FILES or cancel.is_set() or time.monotonic()>deadline:
+            key='probe_budget'; counts[key]=counts.get(key,0)+len(manifest)-idx
+            break
+        result=probe(rec,rule.path)
+        if result=='verified':good.append(rec)
+        else:
+            key='native_'+(result if result in ('changed','blocked','locked_or_denied') else 'blocked')
+            counts[key]=counts.get(key,0)+1
+    counts['candidate']=len(good)
+    row['eligible_files']=len(good); row['eligible_bytes']=sum(f.size for f in good)
+    return good
+
 class Auditor:
     def __init__(self,rules_factory=windows_rules,volumes=volume_overview,metrics=system_metrics,
-                 unlink=windows_unlink,log_dir=None,cleanup_enabled=True):
+                 unlink=windows_unlink,log_dir=None,cleanup_enabled=True,probe=None):
         self.rules_factory=rules_factory; self.volumes_fn=volumes; self.metrics_fn=metrics; self.unlink=unlink
+        self.probe=probe or (windows_probe if unlink is windows_unlink else fixture_probe)
         self.log_dir=Path(log_dir) if log_dir else None
         self.cleanup_enabled=bool(cleanup_enabled)
         self.lock=threading.RLock(); self.cancel=threading.Event(); self.state={'phase':'idle','message':'Ready','rows':[],'drives':[],'discovery':[],'cleanup_enabled':self.cleanup_enabled}
@@ -411,7 +448,7 @@ class Auditor:
             self.log_dir.mkdir(parents=True,exist_ok=True)
             if not path_chain_safe(self.log_dir): raise OSError()
             path=self.log_dir/(datetime.date.today().isoformat()+'.jsonl')
-            if path.exists() and (not path_chain_safe(path) or path.stat().st_size>5_000_000): raise OSError()
+            if path.exists() and (not path_chain_safe(path) or path.stat().st_nlink!=1 or path.stat().st_size>5_000_000): raise OSError()
             with path.open('a',encoding='utf-8') as f:
                 f.write(json.dumps({'time':datetime.datetime.now().astimezone().isoformat(),'event':kind,**payload},ensure_ascii=False)+'\n')
         except OSError:
@@ -447,6 +484,7 @@ class Auditor:
                     continue
                 self._progress('Checking '+rule.label)
                 row,mf=scan_rule(rule,self.cancel,time.monotonic()+60,exclusions=exclusions)
+                if rule.mode=='auto' and row['status']=='complete': mf=verify_manifest(row,mf,rule,self.probe,self.cancel)
                 with self.lock:
                     self.rules[rule.id]=rule; self.manifests[rule.id]=mf
                     self.state['rows'].append(row)
@@ -494,25 +532,47 @@ class Auditor:
             roots=[self.rules[i].path for i in ids]
             for i,r in enumerate(roots):
                 if any(i!=j and within(r,s) for j,s in enumerate(roots)): raise ValueError('Overlapping roots.')
-            rows=[{'id':i,'label':self.rules[i].label,'path':str(self.rules[i].path),'files':len(self.manifests[i]),
-                   'bytes':sum(f.size for f in self.manifests[i])} for i in ids]
-            self.plan={'token':secrets.token_urlsafe(32),'ids':tuple(ids),'expires':time.monotonic()+PLAN_TTL,'scan_id':scan_id}
-            return {'token':self.plan['token'],'rows':rows,'expires_seconds':PLAN_TTL}
-    def start_cleanup(self,token,phrase):
+            self.plan=None
+            files=[]; records={}; rows=[]; rejected=0; attempted=0
+            total=sum(len(self.manifests[i]) for i in ids)
+            deadline=time.monotonic()+15
+            for i in ids:
+                rule=self.rules[i]; batch=[]
+                for rec in self.manifests[i]:
+                    if attempted>=MAX_PLAN_FILES or time.monotonic()>deadline:break
+                    attempted+=1
+                    if self.probe(rec,rule.path)!='verified': rejected+=1;continue
+                    fid=secrets.token_hex(12);records[fid]=(i,rec);batch.append(rec)
+                    stamp=lambda ns:datetime.datetime.fromtimestamp(ns/1e9).astimezone().isoformat(timespec='seconds')
+                    files.append({'id':fid,'rule_id':i,'path':str(rec.path),'bytes':rec.size,
+                                  'modified':stamp(rec.mtime_ns),'created_or_changed':stamp(rec.ctime_ns),
+                                  'created':stamp(rec.birth_ns) if rec.birth_ns else None,'links':rec.nlink,'min_age_days':rule.min_age_days})
+                if batch: rows.append({'id':i,'label':rule.label,'path':str(rule.path),'files':len(batch),'bytes':sum(f.size for f in batch)})
+            if not records:raise ValueError('No files passed the fresh native preview checks. Rescan.')
+            self.plan={'token':secrets.token_urlsafe(32),'records':records,'expires':time.monotonic()+PLAN_TTL,'scan_id':scan_id}
+            return {'token':self.plan['token'],'rows':rows,'files':files,'rejected':rejected,'remaining':total-attempted,'expires_seconds':PLAN_TTL}
+    def start_cleanup(self,token,phrase,file_ids=None):
         with self.lock:
             if not self.cleanup_enabled: raise ValueError('Cleanup is locked until Windows fixture tests pass.')
             if self.state['phase']!='ready' or not self.plan or not isinstance(token,str) or phrase!='CLEAN SELECTED':
                 raise ValueError('A valid preview and exact confirmation are required.')
             if not secrets.compare_digest(token,self.plan['token']) or self.plan['expires']<time.monotonic():
                 raise ValueError('Preview is invalid or expired; preview again.')
-            ids=self.plan['ids']; self.plan=None; self.cancel.clear()
-            self.state.update(phase='cleaning',message='Validating selected snapshot; no unselected rows will be touched')
-            threading.Thread(target=self._cleanup,args=(ids,),daemon=True).start()
-    def _cleanup(self,ids):
+            records=self.plan['records']
+            if file_ids is None: raise ValueError('Select exact preview files.')
+            if not isinstance(file_ids,list) or not file_ids or len(file_ids)>MAX_PLAN_FILES or not all(isinstance(i,str) for i in file_ids) or len(set(file_ids))!=len(file_ids) or any(i not in records for i in file_ids):
+                raise ValueError('Select only distinct files included in the current preview.')
+            batches={}
+            for fid in file_ids:
+                i,rec=records[fid];batches.setdefault(i,[]).append(rec)
+            self.plan=None; self.cancel.clear()
+            self.state.update(phase='cleaning',message='Validating selected snapshot; no unselected files will be touched')
+            threading.Thread(target=self._cleanup,args=(batches,),daemon=True).start()
+    def _cleanup(self,batches):
         totals=[]; before=self._volumes()
         try:
-            for i in ids:
-                rule=self.rules[i]; records=self.manifests[i]
+            for i,records in batches.items():
+                rule=self.rules[i]
                 root=rule.path
                 stats={'id':i,'label':rule.label,'path':str(root),'deleted':0,'logical_bytes':0,
                        'changed':0,'blocked':0,'locked_or_denied':0,'not_confirmed':0,'cancelled':0}

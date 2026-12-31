@@ -7,9 +7,9 @@ choice /c YN /m "Run fixture tests now"
 if errorlevel 2 goto finish
 where py >nul 2>nul
 if errorlevel 1 goto fallback
-py -3 -B validate_windows.py
+py -3 -B bootstrap.py --tests-only
 goto finish
 :fallback
-python -B validate_windows.py
+python -B bootstrap.py --tests-only
 :finish
 pause

@@ -1,7 +1,7 @@
 'use strict';
 const token=location.hash.slice(1);
 const $=id=>document.getElementById(id);
-let state={phase:'idle',rows:[],drives:[],discovery:[]}, selected=new Set(), plan=null, lastScan=null;
+let state={phase:'idle',rows:[],drives:[],discovery:[]}, selected=new Set(), plan=null, pickedFiles=new Set(), previewInputs=[], lastScan=null;
 let polling=false, ended=false, lastRendered='', lastHistoryEvent='', lastHierarchy='', lastCustom='', lastManaged='';
 const fmt=n=>{n=Number(n)||0;return n>=1073741824?(n/1073741824).toFixed(2)+' GiB':n>=1048576?(n/1048576).toFixed(1)+' MiB':n>=1024?(n/1024).toFixed(1)+' KiB':n+' B'};
 function node(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
@@ -15,19 +15,19 @@ function decisionReason(r){
  if(r.status!=='complete')return 'Unavailable: '+r.status+' (no automatic cleanup).';
  if(r.mode==='manual')return 'Manual action only: use the supported command or settings below.';
  if(r.mode!=='auto')return 'Read-only: not approved for automatic deletion.';
- if(!r.eligible_files)return 'No eligible files matched the automatic cleanup policy.';
- if(!state.cleanup_enabled)return 'Locked: run RUN_TESTS.cmd, then restart.';
+ if(!r.eligible_files)return 'No eligible files passed both the automatic cleanup policy and native verification.';
+ if(!state.cleanup_enabled)return 'Locked: launch START.cmd (automatic QA; RUN_TESTS.cmd is optional).';
  if(state.phase!=='ready')return 'Wait for a finished scan.';
  return 'Selectable: review and preview before confirming.';
 }
-const reasonLabels={manual:'Manual action',read_only:'Read-only',link_or_identity:'Old combined identity check',hard_link:'Multiple hard links',identity_unavailable:'Actual file ID unavailable',protected_attribute:'Protected / hidden / offline attribute',changed_during_scan:'Changed during scan',age:'Too recent (mtime/ctime)',extension:'Extension not allowed',readonly_attribute:'Read-only attribute',candidate:'Matched file policy'};
+const reasonLabels={manual:'Manual action',read_only:'Read-only',link_or_identity:'Old combined identity check',hard_link:'Multiple hard links',identity_unavailable:'Actual file ID unavailable',protected_attribute:'Protected / hidden / offline attribute',changed_during_scan:'Changed during scan',age:'Too recent (mtime/ctime)',extension:'Extension not allowed',readonly_attribute:'Read-only attribute',candidate:'Native-verified candidate',native_locked_or_denied:'In use or access denied',native_changed:'Changed before native verification',native_blocked:'Native safety check blocked',probe_budget:'Not verified within probe budget'};
 function reasonSummary(r){
  if(r.mode!=='auto')return '';
  return Object.entries(r.eligibility_reasons||{}).filter(([,n])=>n>0).map(([key,n])=>(reasonLabels[key]||key)+': '+n.toLocaleString()).join(' · ');
 }
 function chosen(){return state.rows.filter(r=>selected.has(r.id)&&eligible(r))}
 function updateSelection(){
- const candidates=state.rows.filter(r=>r.mode==='auto'&&r.status==='complete'&&r.eligible_files>0);const manual=state.rows.filter(r=>r.mode==='manual'&&r.status==='complete');$('candidate-summary').textContent=fmt(candidates.reduce((n,r)=>n+r.eligible_bytes,0))+' matching automatic candidates · '+fmt(manual.reduce((n,r)=>n+r.bytes,0))+' measured in manual-action locations (not guaranteed reclaimable)'+(state.cleanup_enabled?'':' · cleanup locked');
+ const candidates=state.rows.filter(r=>r.mode==='auto'&&r.status==='complete'&&r.eligible_files>0);const manual=state.rows.filter(r=>r.mode==='manual'&&r.status==='complete');$('candidate-summary').textContent=fmt(candidates.reduce((n,r)=>n+r.eligible_bytes,0))+' native-verified automatic candidates · '+fmt(manual.reduce((n,r)=>n+r.bytes,0))+' measured in manual-action locations (not guaranteed reclaimable)'+(state.cleanup_enabled?'':' · cleanup locked');
  const rows=chosen();$('selected-summary').textContent=rows.length+' selected categories · '+rows.reduce((n,r)=>n+r.eligible_files,0).toLocaleString()+' eligible files · '+fmt(rows.reduce((n,r)=>n+r.eligible_bytes,0));
  $('preview').disabled=!rows.length;
 }
@@ -43,7 +43,7 @@ function drawRows(){
   td(tr,fmt(r.bytes)+' · '+r.files.toLocaleString()+' files','num');
   td(tr,fmt(r.eligible_bytes)+' · '+r.eligible_files.toLocaleString(),'num');
   const decision=td(tr);add(decision,'span',r.mode.toUpperCase()+' · '+r.status,'tag '+r.mode);add(decision,'p',decisionReason(r),'small');add(decision,'p',r.note,'small');
-  const reasons=reasonSummary(r);if(reasons)add(decision,'p',reasons,'small');if(r.withheld_candidates)add(decision,'p',r.withheld_candidates+' matched files withheld because scan coverage was incomplete.','small');
+  const reasons=reasonSummary(r);if(reasons)add(decision,'p',reasons,'small');if(r.policy_matched_files!==undefined)add(decision,'p','Policy matches: '+r.policy_matched_files+' / '+fmt(r.policy_matched_bytes)+'; verified: '+r.eligible_files,'small');if(r.withheld_candidates)add(decision,'p',r.withheld_candidates+' matched files withheld because scan coverage was incomplete.','small');
   if(r.action){add(decision,'code',r.action,'path');
    if(r.action==='Windows Storage settings'){const b=add(decision,'button','Open Windows Storage','small');b.onclick=async()=>{try{await api('settings')}catch(e){message(e.message,true)}}}
    else {const b=add(decision,'button','Copy instruction','small');b.onclick=async()=>{try{await navigator.clipboard.writeText(r.action);message('Instruction copied; review before running.')}catch(e){message('Copy manually from the displayed instruction.',true)}}}
@@ -81,13 +81,13 @@ function drawManaged(){
  if(!state.managed_areas?.length)add($('managed-areas'),'p','No Windows-managed area measurements yet.');
 }
 function render(){
- $('status-pill').textContent=state.phase;$('gate').textContent=state.cleanup_enabled?'Cleanup gate: Windows fixture QA passed.':'Cleanup gate: locked. Run RUN_TESTS.cmd on Windows, then restart. Audit remains available.';message(state.message||'Ready',state.phase==='error');
+ $('status-pill').textContent=state.phase;$('gate').textContent=state.cleanup_enabled?'Startup integrity + Windows fixture QA passed. Cleanup requires explicit per-file selection.':'Cleanup locked: launch START.cmd on Windows to run automatic QA. Audit remains available.';message(state.message||'Ready',state.phase==='error');
  const busy=['scanning','cleaning'].includes(state.phase);
  $('scan').disabled=busy;$('deep').disabled=busy;$('cancel').disabled=!busy;$('exit').disabled=busy;$('report').disabled=busy||!state.scan_id;
  if(state.scan_id!==lastScan){selected.clear();lastScan=state.scan_id}
  if(state.phase!=='ready')selected.clear();
  clear('drives');
- for(const d of state.drives||[]){const box=add($('drives'),'div',undefined,'drive');add(box,'span',d.drive+(d.drive_type?' · '+d.drive_type:''));add(box,'strong',fmt(d.free)+' free');add(box,'span',fmt(d.total)+' total','meta');const bar=add(box,'div',undefined,'bar'+(d.free/d.total<.1?' low':''));const span=add(bar,'span');span.style.width=(d.total?Math.min(100,Math.max(0,d.used/d.total*100)):0)+'%'}
+ for(const d of state.drives||[]){const box=add($('drives'),'div',undefined,'drive');add(box,'span',d.drive+(d.drive_type?' · '+d.drive_type:''));add(box,'strong',fmt(d.free)+' free');add(box,'span',fmt(d.total)+' total','meta');if(d.free<1073741824||d.free/d.total<.01)add(box,'p','Critical low space. Inspect largest folders; do not delete unknown files.','error');const bar=add(box,'div',undefined,'bar'+(d.free/d.total<.1?' low':''));const span=add(bar,'span');span.style.width=(d.total?Math.min(100,Math.max(0,d.used/d.total*100)):0)+'%'}
  if(!state.drives?.length)add($('drives'),'p','No local-drive data available.');
  const m=state.metrics||{};$('metrics').textContent=m.ram_total?'RAM free: '+fmt(m.ram_free)+' / '+fmt(m.ram_total)+' · Pagefile allocated: '+fmt(m.pagefile_allocated)+' · Used: '+fmt(m.pagefile_used):m.status||'';
  drawRows();
@@ -110,11 +110,31 @@ $('scan').onclick=()=>runScan(false);$('deep').onclick=()=>runScan(true);
 $('cancel').onclick=async()=>{try{await api('cancel')}catch(e){message(e.message,true)}};
 $('settings').onclick=async()=>{try{await api('settings')}catch(e){message(e.message,true)}};
 $('filter').onchange=drawRows;$('clear').onclick=()=>{selected.clear();drawRows()};
-$('preview').onclick=async()=>{try{plan=await api('plan',{scan_id:state.scan_id,ids:chosen().map(r=>r.id)});clear('plan-rows');for(const r of plan.rows){add($('plan-rows'),'strong',r.label+' — '+r.files+' files, '+fmt(r.bytes));add($('plan-rows'),'p',r.path,'path')}$('phrase').value='';$('execute').disabled=true;$('confirm').showModal()}catch(e){message(e.message,true)}};
-$('phrase').oninput=()=>$('execute').disabled=$('phrase').value!=='CLEAN SELECTED';
-$('abort').onclick=()=>{$('confirm').close();plan=null};
-$('confirm').addEventListener('cancel',()=>{plan=null});
-$('execute').onclick=async()=>{if(!plan)return;$('execute').disabled=true;try{await api('cleanup',{token:plan.token,phrase:$('phrase').value});plan=null;$('confirm').close();await poll()}catch(e){$('confirm').close();plan=null;message(e.message,true)}};
+function updatePlanSelection(){
+ const files=(plan?.files||[]).filter(f=>pickedFiles.has(f.id));
+ $('plan-summary').textContent=files.length+' files selected · '+fmt(files.reduce((n,f)=>n+f.bytes,0));
+ $('execute').disabled=!files.length||$('phrase').value!=='CLEAN SELECTED';
+}
+$('preview').onclick=async()=>{try{
+ $('preview').disabled=true;
+ plan=await api('plan',{scan_id:state.scan_id,ids:chosen().map(r=>r.id)});
+ clear('plan-rows');clear('plan-files');pickedFiles=new Set();previewInputs=[];
+ for(const r of plan.rows){add($('plan-rows'),'strong',r.label+' — '+r.files+' files, '+fmt(r.bytes));add($('plan-rows'),'p',r.path,'path')}
+ add($('plan-rows'),'p','Recheck rejected: '+plan.rejected+' · Outside this batch: '+plan.remaining+' · Preview expires in '+plan.expires_seconds+' seconds. Only displayed and checked files can be removed.','small');
+ for(const f of plan.files){
+  const row=add($('plan-files'),'div',undefined,'candidate-file');
+  const label=add(row,'label',undefined,'check');const input=node('input');input.type='checkbox';input.checked=false;previewInputs.push([input,f.id]);input.setAttribute('aria-label','Select exact file '+f.id);label.append(input);add(label,'strong',fmt(f.bytes));
+  input.addEventListener('change',()=>{input.checked?pickedFiles.add(f.id):pickedFiles.delete(f.id);updatePlanSelection()});
+  add(row,'p',f.path,'path');add(row,'p','Modified: '+f.modified+' · Created: '+(f.created||'unavailable')+' · Creation/change: '+f.created_or_changed+' · Links: '+f.links+' · Minimum timestamp age: '+f.min_age_days+' days','small');
+ }
+ $('phrase').value='';updatePlanSelection();$('confirm').showModal()
+ }catch(e){message(e.message,true)}finally{updateSelection()}};
+$('select-preview-all').onclick=()=>{if(!plan)return;for(const [input,id] of previewInputs){input.checked=true;pickedFiles.add(id)}updatePlanSelection()};
+$('clear-preview-all').onclick=()=>{for(const [input] of previewInputs)input.checked=false;pickedFiles.clear();updatePlanSelection()};
+$('phrase').oninput=updatePlanSelection;
+$('abort').onclick=()=>{$('confirm').close();plan=null;pickedFiles.clear()};
+$('confirm').addEventListener('cancel',()=>{plan=null;pickedFiles.clear()});
+$('execute').onclick=async()=>{if(!plan||!pickedFiles.size)return;$('execute').disabled=true;try{await api('cleanup',{token:plan.token,phrase:$('phrase').value,file_ids:[...pickedFiles]});plan=null;pickedFiles.clear();$('confirm').close();await poll()}catch(e){$('confirm').close();plan=null;pickedFiles.clear();message(e.message,true)}};
 $('report').onclick=()=>{const data=JSON.stringify(state,null,2);const url=URL.createObjectURL(new Blob([data],{type:'application/json'}));const a=node('a');a.href=url;a.download='StorageSentry-report-'+new Date().toISOString().slice(0,10)+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};
 async function history(){try{const d=await api('history');clear('history');for(const h of d.history){const tr=add($('history'),'tr');td(tr,h.time||'');td(tr,h.event||'');td(tr,h.drives.map(x=>x.drive+' '+fmt(x.free)).join(' · '));td(tr,fmt(h.cache_bytes))}if(!d.history.length)td(add($('history'),'tr'),'No local history yet.').colSpan=4;clear('growth');
  const g=d.growth;if(!g){add($('growth'),'p','Two audit snapshots are needed.')}else{add($('growth'),'p',g.from+' → '+g.to,'small');const delta=n=>(n>0?'+':n<0?'−':'')+fmt(Math.abs(n));for(const v of g.drives)add($('growth'),'p',v.drive+' net used change: '+delta(v.used_delta));for(const v of g.caches)add($('growth'),'p',v.label+': '+delta(v.delta),'small');if(!g.caches.length)add($('growth'),'p','No comparable cache-size change detected.','small')}}catch(e){message(e.message,true)}}

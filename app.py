@@ -7,7 +7,7 @@ from core import Auditor, path_chain_safe, protected
 
 ROOT=Path(__file__).resolve().parent
 MAX_BODY=32_768
-QA_FILES=('core.py','deep_audit.py','app.py','index.html','ui.js','style.css','test_core.py','test_deep.py','test_ui.js','validate_windows.py')
+QA_FILES=('core.py','deep_audit.py','app.py','index.html','ui.js','style.css','test_core.py','test_deep.py','test_ui.js','validate_windows.py','bootstrap.py','test_preflight.py','release_payload.zip')
 
 def fingerprint():
     h=hashlib.sha256()
@@ -18,7 +18,7 @@ def fingerprint():
 def qa_passed():
     try:
         p=ROOT/'windows_qa_pass.json'
-        return path_chain_safe(p) and json.loads(p.read_text(encoding='utf-8')).get('fingerprint')==fingerprint()
+        return path_chain_safe(p) and p.stat().st_nlink==1 and json.loads(p.read_text(encoding='utf-8')).get('fingerprint')==fingerprint()
     except (OSError,ValueError,AttributeError): return False
 
 def compare_audits(audits):
@@ -116,8 +116,8 @@ class Handler(BaseHTTPRequestHandler):
                 if set(body)!={'scan_id','ids'}: raise ValueError('Unexpected plan fields')
                 return self._send(200,e.create_plan(body['scan_id'],body['ids']))
             if self.path=='/api/cleanup':
-                if set(body)!={'token','phrase'}: raise ValueError('Unexpected cleanup fields')
-                e.start_cleanup(body['token'],body['phrase']);return self._send(202,{'ok':True})
+                if set(body)!={'token','phrase','file_ids'}: raise ValueError('Unexpected cleanup fields')
+                e.start_cleanup(body['token'],body['phrase'],body['file_ids']);return self._send(202,{'ok':True})
             if self.path=='/api/open':
                 if set(body)!={'id'} or not isinstance(body['id'],str): raise ValueError('Invalid row')
                 # No arbitrary paths from HTTP clients; open only a currently audited folder.
@@ -166,11 +166,11 @@ def main():
         print('For safety, restart StorageSentry as a normal user, not Administrator.')
         return 1
     log_dir=Path(os.environ['USERPROFILE'])/'AppData'/'Local'/'StorageSentry'/'logs'
-    engine=Auditor(log_dir=log_dir,cleanup_enabled=qa_passed())
+    engine=Auditor(log_dir=log_dir,cleanup_enabled=qa_passed() and os.environ.get('STORAGESENTRY_STARTUP_VERIFIED')=='1')
     token=secrets.token_urlsafe(32)
     with LocalServer(engine,token) as server:
         url=server.origin+'/#'+token
-        print('Native cleanup gate:', 'UNLOCKED (fixture QA passed)' if engine.cleanup_enabled else 'LOCKED — run RUN_TESTS.cmd, then restart')
+        print('Native cleanup gate:', 'UNLOCKED (fixture QA passed)' if engine.cleanup_enabled else 'LOCKED — launch START.cmd for verified startup')
         print('StorageSentry is local-only. Leave this window open; use Exit in the UI when done.')
         print('Open this local session URL if the browser did not open automatically:\n'+url)
         try: webbrowser.open(url)

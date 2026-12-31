@@ -3,3 +3,5 @@
 textarea{width:100%;max-width:550px;border:1px solid #cbd5e1;border-radius:6px;padding:8px;font:inherit}summary{cursor:pointer;color:#334155;font-weight:600}
 
 h3{font-size:14px;margin:16px 0 7px}.check{display:inline-flex;gap:6px;align-items:center;font-size:13px}.tree-node{border-left:2px solid #e1e7ef;margin:7px 0 7px 12px;padding:6px 0 6px 10px}.tree-node summary{overflow-wrap:anywhere}.tree-node button{margin:3px 0}.tree-node p{margin:4px 0}#hierarchy>.drive,#custom-hierarchy>.drive{margin:10px 0}.tree-node .small{color:#566476}
+
+.candidate-file{padding:10px 0;border-bottom:1px solid #e2e8f0}.candidate-file p{margin:4px 0;overflow-wrap:anywhere}.candidate-file input[type=checkbox]{width:17px;margin:0}.candidate-file .path{max-width:none}#plan-files{max-height:40vh;overflow:auto}#plan-summary{font-weight:600}

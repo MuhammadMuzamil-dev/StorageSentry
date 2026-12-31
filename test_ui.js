@@ -16,8 +16,8 @@ const context={document:{getElementById:element,createElement:t=>new Element(t),
  fetch:async(url,opts)=>{const body=JSON.parse(opts.body);requests.push({url,body,headers:opts.headers});let data={ok:true};
   if(url==='/api/state')data=state;
   if(url==='/api/history')data={history:[]};
-  if(url==='/api/plan'){assert.deepEqual(body.ids,['a']);data={token:'preview-only',rows:[{label:'A',path:'fixture/a',files:1,bytes:100}]}}
-  if(url==='/api/cleanup'){cleanupCalls++;assert.deepEqual(body,{token:'preview-only',phrase:'CLEAN SELECTED'})}
+  if(url==='/api/plan'){assert.deepEqual(body.ids,['a']);data={token:'preview-only',rejected:0,remaining:0,expires_seconds:300,files:[{id:'file-a',path:'fixture/a/a.zip',bytes:100,modified:'old',created_or_changed:'old',links:1,min_age_days:1,created:'old'}],rows:[{label:'A',path:'fixture/a',files:1,bytes:100}]}}
+  if(url==='/api/cleanup'){cleanupCalls++;assert.deepEqual(body,{token:'preview-only',phrase:'CLEAN SELECTED',file_ids:['file-a']})}
   return {ok:true,json:async()=>data}},
  confirm:()=>true,setInterval:()=>{},setTimeout,URL,Blob,console};
 vm.createContext(context);
@@ -46,7 +46,8 @@ vm.runInContext(fs.readFileSync('ui.js','utf8'),context);
  element('abort').onclick();assert.equal(cleanupCalls,0);
  await element('preview').onclick();
  element('phrase').value='WRONG';element('phrase').oninput();assert.equal(element('execute').disabled,true);
- element('phrase').value='CLEAN SELECTED';element('phrase').oninput();assert.equal(element('execute').disabled,false);
+ element('phrase').value='CLEAN SELECTED';element('phrase').oninput();assert.equal(element('execute').disabled,true);
+ const file=element('plan-files').children[0].children[0].children[0];assert.equal(file.checked,false);element('select-preview-all').onclick();assert.equal(file.checked,true);element('clear-preview-all').onclick();assert.equal(file.checked,false);assert.equal(element('execute').disabled,true);file.checked=true;file.listeners.change();assert.equal(element('execute').disabled,false);
  await element('execute').onclick();assert.equal(cleanupCalls,1);
  const tree={path:'fixture',bytes:23,files:2,direct_bytes:0,hidden_bytes:0,large_files:0,excluded:1,errors:0,allocated_bytes:24,allocation_unknown:0,duplicate_links:0,children_count:1,children:[{path:'fixture/sub',bytes:23,files:2,direct_bytes:23,hidden_bytes:0,large_files:0,excluded:0,errors:0,children_count:0,children:[]}]};
  context.treeFixture={drive:'fixture',tree,logical_bytes:23,files:2,entries:3,elapsed_s:1,hidden_bytes:0,excluded_entries:1,errors:0,depth_limited:0,status:'complete within allowed scope',allocation_requested:false,largest_folders:[]};

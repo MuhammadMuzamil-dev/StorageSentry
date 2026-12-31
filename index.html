@@ -2,7 +2,7 @@
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>StorageSentry</title><link rel="stylesheet" href="/style.css"></head>
 <body>
-<header><div><h1>StorageSentry v1.2</h1><p>Local storage audit and controlled cache cleanup</p></div><span id="status-pill">Ready</span></header>
+<header><div><h1>StorageSentry v1.3</h1><p>Local storage audit and controlled cache cleanup</p></div><span id="status-pill">Ready</span></header>
 <main>
 <section class="panel controls" aria-label="Audit controls">
  <div><h2>Audit</h2><p>Nothing is deleted by scanning. Private and protected locations are excluded.</p></div>
@@ -13,14 +13,22 @@
  <p class="small">Personal profile stores, credentials, protected system areas, system attributes, links/junctions and offline cloud placeholders remain excluded. No contents are read.</p></details>
  <details><summary>Extra privacy exclusions (optional)</summary><p>Enter absolute folder paths, one per line. These are excluded from this scan; the built-in protected folders always remain excluded.</p><textarea id="exclusions" rows="3" placeholder="D:\PrivateProjects"></textarea></details><details><summary>Inspect selected non-sensitive folders (read-only)</summary><p>Optional: enter up to 5 exact folder paths, one per line. Choose only folders you have verified are not confidential. Whole user folders and protected paths are blocked. These results are never cleanable.</p><textarea id="custom-paths" rows="3" placeholder="D:\Installers"></textarea></details><p id="gate" class="small"></p><p id="job-message" role="status" aria-live="polite">Ready to scan.</p>
 </section>
+<section class="panel"><details><summary>How to use StorageSentry</summary><ol>
+<li>Start with Scan safe caches. Wait for the finished status; nothing is deleted.</li>
+<li>Filter Matching cleanup candidates. Review the reason and exact directory; select a category to preview individual files.</li>
+<li>Review the exact path, file timestamps, size and links. Check only the individual files you want removed. Close relevant apps/builds first; type the confirmation phrase. File age does not prove inactivity.</li>
+<li>Manual actions: review the supplied command or Windows Storage setting; never delete managed or protected folders directly.</li>
+<li>Deep local-drive audit: start Standard, expand the largest nodes, then use selected-folder inspection for smaller branches. Discovery only identifies storage usage, not junk. Extended and allocated-byte modes may take longer.</li>
+<li>After cleaning, compare actual free-space change and rescan. Storage history helps identify growth over time.</li>
+</ol></details></section>
 <section class="panel"><h2>Local drives</h2><div id="drives" class="drive-grid"><p>Run a scan to load disk information.</p></div><div id="metrics"></div></section>
-<section class="panel"><div class="heading"><div><h2>Cache audit</h2><p>Measured = logical size of scanned files. Eligible = files matching the strict automatic cleanup policy, not all reclaimable data. Manual actions and read-only locations are not selectable.</p></div><button id="report" disabled>Export JSON report</button></div>
+<section class="panel"><div class="heading"><div><h2>Cache audit</h2><p>Measured = logical size of scanned files. Eligible = policy matches verified by a Windows file-handle probe, not all reclaimable data. Manual actions and read-only locations are not selectable.</p></div><button id="report" disabled>Export JSON report</button></div>
  <div class="actions"><label for="filter">Show</label><select id="filter"><option value="all">All locations</option><option value="eligible">Matching cleanup candidates</option><option value="manual">Manual cleanup</option><option value="present">Existing locations</option></select><button id="clear">Clear selection</button><button id="preview" class="primary" disabled>Preview selected cleanup</button></div>
  <p id="candidate-summary"></p><p id="selected-summary" role="status">No selection.</p>
  <div class="table-wrap"><table><thead><tr><th>Choose</th><th>Category / exact location</th><th>Measured</th><th>Eligible</th><th>Decision / instructions</th></tr></thead><tbody id="rows"><tr><td colspan="5">Run a scan to inspect known cache locations.</td></tr></tbody></table></div>
 </section>
 <section class="panel"><h2>Deep storage hierarchy</h2>
- <p>Recursive metadata audit within allowed areas. Expand the largest folders. All measured files contribute to totals; only the largest eight children per level are displayed (three levels). Use selected-folder inspection for deeper views. All discovery data is read-only.</p>
+ <p>Recursive metadata audit within allowed areas. Expand the largest folders. All measured files contribute to totals; only the largest eight children per level are displayed (three levels). Use selected-folder inspection for deeper views. All discovery data is read-only. Large or old folders are not necessarily junk; inspect before moving known personal data to a verified backup.</p>
  <p id="deep-coverage"></p><div id="hierarchy"><p>Run Deep local-drive audit.</p></div>
  <h3>Selected folder inspections</h3><div id="custom-hierarchy"></div>
  <h3>Windows-managed areas</h3><p class="small">Separate logical sizes, not additive to drive usage or reclaimable bytes. Never delete these directly.</p><div id="managed-areas"></div>
@@ -29,6 +37,6 @@
 <section class="panel"><div class="heading"><div><h2>Storage history</h2><p>Local audit and cleanup records; no individual file names or contents. Growth compares the last two audit snapshots and does not establish causation.</p></div><button id="history-refresh">Refresh history</button></div><div class="table-wrap"><table><thead><tr><th>Time</th><th>Event</th><th>Free by drive</th><th>Measured caches</th></tr></thead><tbody id="history"></tbody></table></div><h3>Storage changes since previous audit</h3><div id="growth"></div></section>
 <p class="footer">No telemetry or background scheduling. Logs: %USERPROFILE%\AppData\Local\StorageSentry\logs. No admin privileges. Permanent deletion is limited to selected eligible cache files.</p>
 </main>
-<dialog id="confirm"><h2>Confirm permanent cleanup</h2><p>The listed eligible files will be removed, not moved to Recycle Bin. Changes since the scan, locked files, hard links and protected paths will be skipped.</p><div id="plan-rows"></div><p>Close applications/builds using these caches. This action cannot be undone.</p><label for="phrase">Type CLEAN SELECTED to confirm</label><input id="phrase" autocomplete="off" placeholder="CLEAN SELECTED"><div class="actions"><button id="abort">Cancel</button><button id="execute" class="danger" disabled>Clean selected files</button></div></dialog>
+<dialog id="confirm"><h2>Confirm permanent cleanup</h2><p>Only individual files you check below may be permanently removed, not moved to Recycle Bin. Changes since the scan, locked files, hard links and protected paths will be skipped.</p><div id="plan-rows"></div><h3>Choose exact files (initially unchecked)</h3><div class="actions"><button id="select-preview-all">Select all displayed</button><button id="clear-preview-all">Clear file selection</button></div><div id="plan-files"></div><p id="plan-summary" role="status"></p><p>Close applications/builds using these caches. This action cannot be undone.</p><label for="phrase">Type CLEAN SELECTED to confirm</label><input id="phrase" autocomplete="off" placeholder="CLEAN SELECTED"><div class="actions"><button id="abort">Cancel</button><button id="execute" class="danger" disabled>Clean selected files</button></div></dialog>
 <script src="/ui.js"></script>
 </body></html>
