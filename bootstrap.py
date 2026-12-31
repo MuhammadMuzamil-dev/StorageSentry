@@ -2,9 +2,10 @@
 import os, sys, stat, hashlib, tempfile, zipfile, io, subprocess
 from pathlib import Path
 
-EXPECTED_SHA256 = 'bd982413a965824da502d9cd978d7bd755d663e640fc9f63c9790d77a8618188'
+EXPECTED_SHA256 = '1c16cd4d22aceecca5a59c5075f5c4c6776daaa1f0af5c78efe18cb6ae35d5d6'
 OWNED = ('app.py','core.py','deep_audit.py','index.html','style.css','ui.js',
-         'test_core.py','test_deep.py','test_ui.js','test_preflight.py','validate_windows.py')
+         'test_core.py','test_deep.py','test_ui.js','test_preflight.py','validate_windows.py',
+         'test_browser.py','test_headless_windows.py')
 REPARSE=0x400
 
 def safe_dir(path):

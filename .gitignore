@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+windows_qa_pass.json
+repair_backups/
+*.jsonl
+StorageSentry-report-*.json
+.env
+.env.*
+.venv/
+.vscode/
+.DS_Store
+Thumbs.db

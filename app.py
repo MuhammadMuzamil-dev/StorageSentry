@@ -7,7 +7,7 @@ from core import Auditor, path_chain_safe, protected
 
 ROOT=Path(__file__).resolve().parent
 MAX_BODY=32_768
-QA_FILES=('core.py','deep_audit.py','app.py','index.html','ui.js','style.css','test_core.py','test_deep.py','test_ui.js','validate_windows.py','bootstrap.py','test_preflight.py','release_payload.zip')
+QA_FILES=('core.py','deep_audit.py','app.py','index.html','ui.js','style.css','test_core.py','test_deep.py','test_ui.js','validate_windows.py','bootstrap.py','test_preflight.py','test_browser.py','test_headless_windows.py','release_payload.zip')
 
 def fingerprint():
     h=hashlib.sha256()

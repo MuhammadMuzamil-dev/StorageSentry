@@ -1,7 +1,28 @@
-StorageSentry v1.3 QA
-Build-host test execution: python -B -m unittest -v test_core test_deep test_preflight
-39 cases discovered: 33 passed; 6 actual Windows kernel cases skipped on Linux.
-Node test_ui.js: PASS (mock DOM/API event flow, exact per-file selection, confirmation and cancellation).
-Coverage: read-only scan, policy explanations, recent log rejection, hardlinks, reparse links, identity fallback, native probe simulation/withholding, exact subset cleanup, changed/new file handling, partial/cancelled scans, HTTP local authentication, unknown IDs, manual/read-only protections, deep hierarchy, allocation and growth, release integrity, known-file repair and backup, corrupt/unsafe payload rejection.
-Actual native fixture tests on Windows and real browser acceptance of v1.3 are pending. START.cmd executes the full Windows fixture QA before launch. No real user cache deletion performed.
-Previous reports retained as explicitly archived v1.2 records.
+StorageSentry v1.4 — final QA
+Date: 2026-12-31, Asia/Karachi
+
+Verified in isolated build environment:
+- Python unittest suite (test_core, test_deep, test_preflight): 44 discovered, 37 passed, 7 Windows-native checks skipped (Linux).
+- Node mock UI/API test: PASS.
+- JavaScript syntax validation: PASS.
+- Deterministic release bundle digest and integrity validation: PASS.
+- A real Chromium/Playwright launch on the Linux build host was unavailable because the installed Chromium wrapper lacked its executable. The actual Windows Chrome test below superseded this limitation.
+
+Verified on the owner's actual Windows PC (Remote Desktop Commander):
+- Independent native cleanup smoke fixture: PASS. Selected dummy archive physically removed, changed/unselected/protected dummy files preserved.
+- Windows unittest suite: 44 discovered, 41 passed, 3 skipped (privilege-dependent fixture tests). Zero failures/errors.
+- Real Chrome headless integration with a newly created temporary profile, real loopback HTTP, real production Windows cleanup backend and test-only synthetic cache: PASS. Browser scan -> preview -> exact file selection -> CLEAN SELECTED -> click -> HTTP acceptance -> native removal -> per-file receipt. Changed and unchecked files preserved, stale preview visibly rejected, protected dummy preserved, navigation token retained.
+- No user's actual cache files or personal files were deleted. No actual browser profiles were accessed. Native test was run with the validated implementation source in a temporary fixture, not by installing the final delivered ZIP on the PC.
+
+Defects addressed:
+- Windows FILE_DISPOSITION_INFO uses a one-byte BOOLEAN, not a four-byte BOOL. Native implementation now conforms to Microsoft Win32 API definition.
+- Previously volume telemetry could throw before entering the cleanup worker's error handling. Guarded independently, with actual per-file results retained.
+- Prior PC log contained audit records but no completed cleanup event; exact original click failure stage cannot be concluded. New preview and accepted cleanup request records; per-file diagnostics, native error codes, and zero-removal messages distinguish submission, skip, failure and confirmed deletion.
+- Duplicate preview/cleanup submissions guarded, explicit expiration, persistent API errors, result navigation, and no session-token loss via section navigation.
+- Additional privacy-root/name checks, hardlink log-read guard, guarded HTTP errors, and no automatic widening of cleanup eligibility.
+
+Sources:
+https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_disposition_info
+https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle
+
+Limitations: no exhaustive guarantee of future software dependencies, unknown confidential folder names, freed-space amount, or other OS configurations; current handle validation does not force locked files. START.cmd runs fresh native fixture QA before enabling cleanup. Real-cache acceptance remains explicitly user-controlled.
